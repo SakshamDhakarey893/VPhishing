@@ -1,0 +1,191 @@
+{% set meta = report.email_metadata %}
+{% set hdr = report.header_analysis %}
+{% set urls = report.url_analysis %}
+{% set atts = report.attachment_analysis %}
+{% set intel = report.threat_intel %}
+{% set cls = report.classification %}
+
+<div class="soc-card mb-4">
+  <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+    <div>
+      <div class="text-secondary small">Final Classification</div>
+      <div class="d-flex align-items-center gap-3 mt-1">
+        <span class="badge-verdict badge-{{ cls.verdict }} fs-6">{{ cls.verdict }}</span>
+        <span class="fs-4 fw-bold">{{ cls.risk_score }}/100</span>
+        <span class="text-secondary small">Confidence: {{ cls.confidence }}</span>
+      </div>
+    </div>
+    {% if investigation_id %}
+    <div class="d-flex gap-2">
+      <a href="{{ url_for('export_report', investigation_id=investigation_id, fmt='json') }}" class="btn btn-sm btn-outline-info">Export JSON</a>
+      <a href="{{ url_for('export_report', investigation_id=investigation_id, fmt='csv') }}" class="btn btn-sm btn-outline-info">Export CSV</a>
+      <a href="{{ url_for('export_report', investigation_id=investigation_id, fmt='html') }}" class="btn btn-sm btn-outline-info">Export HTML</a>
+    </div>
+    {% endif %}
+  </div>
+  <hr class="border-secondary-subtle">
+  <h6 class="text-info">Evidence-Based Explanation</h6>
+  <ul class="mb-0">
+    {% for reason in report.explanation %}
+    <li>{{ reason }}</li>
+    {% endfor %}
+  </ul>
+</div>
+
+<div class="row g-4 mb-4">
+  <div class="col-lg-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Email Metadata</h5>
+      <dl class="row small mb-0">
+        <dt class="col-sm-4 text-secondary">Source File</dt><dd class="col-sm-8">{{ meta.source_file }}</dd>
+        <dt class="col-sm-4 text-secondary">Subject</dt><dd class="col-sm-8">{{ meta.subject }}</dd>
+        <dt class="col-sm-4 text-secondary">From</dt><dd class="col-sm-8">{{ meta.sender }}</dd>
+        <dt class="col-sm-4 text-secondary">To</dt><dd class="col-sm-8">{{ meta.recipient }}</dd>
+        <dt class="col-sm-4 text-secondary">Reply-To</dt><dd class="col-sm-8">{{ meta.reply_to or "N/A" }}</dd>
+        <dt class="col-sm-4 text-secondary">Return-Path</dt><dd class="col-sm-8">{{ meta.return_path or "N/A" }}</dd>
+        <dt class="col-sm-4 text-secondary">Date</dt><dd class="col-sm-8">{{ meta.date or "N/A" }}</dd>
+        <dt class="col-sm-4 text-secondary">Message-ID</dt><dd class="col-sm-8 text-break">{{ meta.message_id or "N/A" }}</dd>
+      </dl>
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Header &amp; Authentication Analysis</h5>
+      <div class="d-flex flex-wrap gap-2 mb-3">
+        <span class="badge bg-dark border border-secondary">SPF: {{ hdr.spf }}</span>
+        <span class="badge bg-dark border border-secondary">DKIM: {{ hdr.dkim }}</span>
+        <span class="badge bg-dark border border-secondary">DMARC: {{ hdr.dmarc }}</span>
+        <span class="badge bg-dark border border-secondary">Hops: {{ hdr.received_hop_count }}</span>
+      </div>
+      <ul class="small mb-2">
+        <li>Reply-To Mismatch: <strong>{{ "Yes" if hdr.reply_to_mismatch else "No" }}</strong></li>
+        <li>Return-Path Mismatch: <strong>{{ "Yes" if hdr.return_path_mismatch else "No" }}</strong></li>
+        <li>Display-Name Spoof: <strong>{{ "Yes" if hdr.display_name_spoof else "No" }}</strong></li>
+      </ul>
+      {% if hdr.findings %}
+      <h6 class="small text-secondary mt-3">Header Findings</h6>
+      <ul class="small mb-0">
+        {% for f in hdr.findings %}
+        <li><span class="text-uppercase text-info">[{{ f.severity }}]</span> {{ f.detail }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </div>
+  </div>
+</div>
+
+<div class="soc-card mb-4">
+  <h5 class="text-info mb-3">URL Analysis ({{ urls.total_urls }} extracted, defanged for safety)</h5>
+  {% if urls.analyzed_urls %}
+  <div class="table-responsive">
+    <table class="table table-dark-soc table-sm align-middle mb-0">
+      <thead>
+        <tr><th>Defanged URL</th><th>Domain</th><th>HTTPS</th><th>Flags</th></tr>
+      </thead>
+      <tbody>
+        {% for u in urls.analyzed_urls %}
+        <tr>
+          <td class="text-break"><code>{{ u.defanged_url }}</code></td>
+          <td>{{ u.host }}</td>
+          <td>{{ "Yes" if u.is_https else "No" }}</td>
+          <td>{{ u.flags|join(", ") if u.flags else "None" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-secondary mb-0">No HTTP/HTTPS URLs detected in this email.</p>
+  {% endif %}
+</div>
+
+<div class="soc-card mb-4">
+  <h5 class="text-info mb-3">Attachment Static Analysis ({{ atts.total_attachments }} attachments)</h5>
+  {% if atts.attachments %}
+  <div class="table-responsive">
+    <table class="table table-dark-soc table-sm align-middle mb-0">
+      <thead>
+        <tr><th>Filename</th><th>MIME</th><th>Magic Type</th><th>Size</th><th>SHA-256</th><th>Flags</th></tr>
+      </thead>
+      <tbody>
+        {% for a in atts.attachments %}
+        <tr>
+          <td>{{ a.safe_filename }}</td>
+          <td class="small">{{ a.declared_mime }}</td>
+          <td class="small">{{ a.magic_type }}</td>
+          <td class="small">{{ a.size_human }}</td>
+          <td class="small text-break"><code>{{ a.sha256 }}</code></td>
+          <td>{{ a.flags|join(", ") if a.flags else "None" }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-secondary mb-0">No attachments found.</p>
+  {% endif %}
+</div>
+
+<div class="row g-4 mb-4">
+  <div class="col-lg-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Threat Intelligence Status</h5>
+      <p class="small mb-2">
+        Mode: <strong>{{ intel.mode }}</strong> |
+        VT Status: <strong>{{ intel.vt_status }}</strong> |
+        URLScan Status: <strong>{{ intel.urlscan_status }}</strong>
+      </p>
+      {% if intel.notes %}
+      <ul class="small text-secondary mb-2">
+        {% for note in intel.notes %}
+        <li>{{ note }}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+      {% for bucket_label, items in [("Hash Results", intel.hash_results), ("URL Results", intel.url_results), ("Domain Results", intel.domain_results), ("URLScan Results", intel.urlscan_results)] %}
+        {% if items %}
+        <h6 class="small text-info mt-2">{{ bucket_label }}</h6>
+        <ul class="small mb-1">
+          {% for item in items %}
+          <li><code>{{ item.indicator }}</code>: {{ item.status }} — {{ item.message }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      {% endfor %}
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Escaped Body Preview (Safe Text Only)</h5>
+      <div class="code-preview">{{ meta.plain_body_preview or meta.html_text_preview or "(No readable text body)" }}</div>
+    </div>
+  </div>
+</div>
+
+<div class="soc-card">
+  <h5 class="text-info mb-3">Extracted IOCs ({{ report.iocs|length }})</h5>
+  {% if report.iocs %}
+  <div class="table-responsive">
+    <table class="table table-dark-soc table-sm align-middle mb-0">
+      <thead>
+        <tr><th>Type</th><th>Value</th><th>Source</th><th>Reputation</th><th>Confidence</th></tr>
+      </thead>
+      <tbody>
+        {% for ioc in report.iocs %}
+        <tr>
+          <td class="text-uppercase small">{{ ioc.ioc_type }}</td>
+          <td class="text-break"><code>{{ ioc.ioc_value }}</code></td>
+          <td class="small">{{ ioc.source }}</td>
+          <td class="small">{{ ioc.reputation }}</td>
+          <td class="small">{{ ioc.confidence }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-secondary mb-0">No IOCs extracted.</p>
+  {% endif %}
+</div>

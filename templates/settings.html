@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Settings & Triage Guide - VPhishing{% endblock %}
+{% block content %}
+<h2 class="mb-1">Platform Settings &amp; Triage Checklist</h2>
+<p class="text-secondary mb-4">Environment configuration status (API key values are never exposed in UI or logs)</p>
+
+<div class="row g-4 mb-4">
+  <div class="col-md-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Threat Intelligence Integration Status</h5>
+      <ul class="list-unstyled mb-0">
+        <li class="mb-2">
+          VirusTotal API v3 (<code>VT_API_KEY</code>):
+          {% if vt_configured %}
+          <span class="badge bg-success">Configured</span>
+          {% else %}
+          <span class="badge bg-secondary">Not Configured (Offline Mode)</span>
+          {% endif %}
+        </li>
+        <li class="mb-2">
+          URLScan.io API (<code>URLSCAN_API_KEY</code>):
+          {% if urlscan_configured %}
+          <span class="badge bg-success">Configured</span>
+          {% else %}
+          <span class="badge bg-secondary">Not Configured (Offline Mode)</span>
+          {% endif %}
+        </li>
+        <li>Max Upload Size: <strong>{{ max_upload_mb }} MB</strong> (.eml only)</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="col-md-6">
+    <div class="soc-card h-100">
+      <h5 class="text-info mb-3">Security Guardrails</h5>
+      <ul class="small mb-0">
+        <li>Attachments are hashed and inspected in memory — never executed on host.</li>
+        <li>Extracted URLs are defanged and never auto-fetched.</li>
+        <li>External API lookups require explicit analyst opt-in per scan.</li>
+        <li>Uploaded emails use randomized UUID filenames outside <code>static/</code>.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div class="soc-card">
+  <h5 class="text-info mb-3">SOC Triage Checklist (<code>data/triage_checklist.md</code>)</h5>
+  <div class="code-preview">{{ checklist_text }}</div>
+</div>
+{% endblock %}

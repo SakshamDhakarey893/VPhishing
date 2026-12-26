@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}VPhishing - Overview{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div>
+    <h2 class="mb-1">VPhishing Phishing Analysis Platform</h2>
+    <p class="text-secondary mb-0">Blue Team email triage, IOC extraction, and explainable verdict scoring</p>
+  </div>
+  <a href="{{ url_for('analyze') }}" class="btn btn-info fw-semibold">Analyse New .eml</a>
+</div>
+
+<div class="row g-3 mb-4">
+  <div class="col-md-3">
+    <div class="soc-card stat-card">
+      <div class="text-secondary small">Total Analysed</div>
+      <div class="stat-value">{{ stats.total_emails }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="soc-card stat-card malicious">
+      <div class="text-secondary small">Malicious</div>
+      <div class="stat-value text-danger">{{ stats.malicious_emails }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="soc-card stat-card suspicious">
+      <div class="text-secondary small">Suspicious</div>
+      <div class="stat-value text-warning">{{ stats.suspicious_emails }}</div>
+    </div>
+  </div>
+  <div class="col-md-3">
+    <div class="soc-card stat-card benign">
+      <div class="text-secondary small">Benign / Inconclusive</div>
+      <div class="stat-value text-success">{{ stats.benign_emails }} <span class="fs-6 text-secondary">/ {{ stats.inconclusive_emails }}</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="soc-card">
+  <div class="d-flex justify-content-between align-items-center mb-3">
+    <h5 class="mb-0">Recent Investigations</h5>
+    <a href="{{ url_for('dashboard') }}" class="btn btn-sm btn-outline-info">Open Full SOC Dashboard</a>
+  </div>
+  {% if recent %}
+    <div class="table-responsive">
+      <table class="table table-dark-soc table-hover align-middle mb-0">
+        <thead>
+          <tr><th>ID</th><th>Subject</th><th>Sender</th><th>Score</th><th>Verdict</th><th>Action</th></tr>
+        </thead>
+        <tbody>
+          {% for inv in recent %}
+          <tr>
+            <td>#{{ inv.id }}</td>
+            <td>{{ inv.subject }}</td>
+            <td>{{ inv.sender }}</td>
+            <td>{{ inv.risk_score }}/100</td>
+            <td><span class="badge-verdict badge-{{ inv.verdict }}">{{ inv.verdict }}</span></td>
+            <td><a href="{{ url_for('view_report', investigation_id=inv.id) }}" class="btn btn-sm btn-outline-light">View</a></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="text-secondary mb-0">No investigations recorded yet. Upload a <code>.eml</code> file to begin.</p>
+  {% endif %}
+</div>
+{% endblock %}

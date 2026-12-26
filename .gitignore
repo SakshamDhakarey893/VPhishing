@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environment
+venv/
+.venv/
+
+# Environment variables and API keys
+.env
+.env.*
+
+!.env.example
+
+# Generated reports
+reports/*
+!reports/.gitkeep
+
+# Temporary files
+*.tmp
+*.log
+
+# Local investigation samples
+samples/
+
+# Runtime uploads and local SQLite database
+uploads/
+data/*.db
+
+# Streamlit secrets and application logs
+.streamlit/secrets.toml
+logs/

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Analyse Email - VPhishing{% endblock %}
+{% block content %}
+<h2 class="mb-1">Analyse Suspicious Email (.eml)</h2>
+<p class="text-secondary mb-4">Static parsing, header authentication inspection, defanged URL checks, and attachment hashing</p>
+
+<div class="soc-card mb-4">
+  <form action="{{ url_for('analyze') }}" method="post" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <div id="eml-dropzone" class="dropzone mb-3">
+      <h5 class="text-info mb-1">Drag &amp; Drop .eml Email File</h5>
+      <p class="text-secondary small mb-0" id="selected-file-label">Or click to select a .eml file (max 10 MB)</p>
+      <input class="d-none" type="file" id="email_file" name="email_file" accept=".eml" required>
+    </div>
+
+    <div class="row g-3 mb-3">
+      <div class="col-md-4">
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="enable_threat_intel" name="enable_threat_intel">
+          <label class="form-check-label small" for="enable_threat_intel">
+            Approve external Threat Intel lookup
+            <span class="text-secondary">({{ "VT Ready" if vt_ready else "VT Offline" }}, {{ "URLScan Ready" if urlscan_ready else "URLScan Offline" }})</span>
+          </label>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="enable_urlscan_submit" name="enable_urlscan_submit">
+          <label class="form-check-label small" for="enable_urlscan_submit">
+            Allow URLScan.io private submission (explicit approval)
+          </label>
+        </div>
+      </div>
+      <div class="col-md-4">
+        <div class="form-check">
+          <input class="form-check-input" type="checkbox" id="enable_dns_lookup" name="enable_dns_lookup">
+          <label class="form-check-label small" for="enable_dns_lookup">
+            Query live DNS for sender MX / SPF / DMARC
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <button type="submit" class="btn btn-info fw-semibold px-4">Analyse Email</button>
+  </form>
+</div>
+
+{% if report %}
+  {% include "_report_sections.html" %}
+{% endif %}
+{% endblock %}

@@ -1,0 +1,101 @@
+{% extends "base.html" %}
+{% block title %}IOC Tracker - VPhishing{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-4">
+  <div>
+    <h2 class="mb-1">IOC Tracker</h2>
+    <p class="text-secondary mb-0">Deduplicated Indicators of Compromise stored in SQLite and synced to CSV</p>
+  </div>
+  <a href="{{ url_for('export_iocs') }}" class="btn btn-outline-info btn-sm">Export IOC CSV</a>
+</div>
+
+<div class="row g-4 mb-4">
+  <div class="col-lg-7">
+    <div class="soc-card h-100">
+      <h5 class="mb-3">Filter &amp; Search IOCs</h5>
+      <form method="get" class="row g-2">
+        <div class="col-sm-4">
+          <select name="type" class="form-select bg-dark text-light border-secondary">
+            {% for t in ["all", "url", "domain", "ip", "email", "sha256"] %}
+            <option value="{{ t }}" {% if ioc_type_filter == t %}selected{% endif %}>{{ t|upper }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-sm-6">
+          <input type="text" name="q" value="{{ search_q }}" class="form-control bg-dark text-light border-secondary" placeholder="Search IOC value or subject...">
+        </div>
+        <div class="col-sm-2">
+          <button type="submit" class="btn btn-info w-100">Filter</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="col-lg-5">
+    <div class="soc-card h-100">
+      <h5 class="mb-3">Add IOC Manually</h5>
+      <form method="post" class="row g-2">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="col-sm-4">
+          <select name="ioc_type" class="form-select form-select-sm bg-dark text-light border-secondary" required>
+            <option value="domain">Domain</option>
+            <option value="url">URL</option>
+            <option value="ip">IP</option>
+            <option value="email">Email</option>
+            <option value="sha256">SHA-256</option>
+          </select>
+        </div>
+        <div class="col-sm-8">
+          <input type="text" name="ioc_value" class="form-control form-control-sm bg-dark text-light border-secondary" placeholder="Indicator value" required>
+        </div>
+        <div class="col-sm-6">
+          <input type="text" name="reputation" class="form-control form-control-sm bg-dark text-light border-secondary" placeholder="Reputation (e.g. malicious)" value="suspicious">
+        </div>
+        <div class="col-sm-6">
+          <input type="text" name="notes" class="form-control form-control-sm bg-dark text-light border-secondary" placeholder="Analyst notes">
+        </div>
+        <div class="col-12">
+          <button type="submit" class="btn btn-sm btn-outline-info">Add IOC</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="soc-card">
+  {% if iocs %}
+  <div class="table-responsive">
+    <table class="table table-dark-soc table-sm table-hover align-middle mb-0">
+      <thead>
+        <tr>
+          <th>Timestamp</th>
+          <th>Email Subject</th>
+          <th>Type</th>
+          <th>IOC Value</th>
+          <th>Source</th>
+          <th>Reputation</th>
+          <th>Confidence</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ioc in iocs %}
+        <tr>
+          <td class="small text-secondary">{{ ioc.timestamp }}</td>
+          <td class="small">{{ ioc.email_subject }}</td>
+          <td class="text-uppercase small">{{ ioc.ioc_type }}</td>
+          <td class="text-break"><code>{{ ioc.ioc_value }}</code></td>
+          <td class="small">{{ ioc.source }}</td>
+          <td class="small">{{ ioc.reputation }}</td>
+          <td class="small">{{ ioc.confidence }}</td>
+          <td class="small text-secondary">{{ ioc.notes }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="text-secondary mb-0">No IOCs matched your query.</p>
+  {% endif %}
+</div>
+{% endblock %}
