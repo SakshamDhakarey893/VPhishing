@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 from streamlit.testing.v1 import AppTest
 
@@ -53,9 +55,9 @@ class TestStreamlitApp(unittest.TestCase):
         sample_bytes = Path("samples/phishing/test_email.eml").read_bytes()
         app_path = Path(__file__).resolve().parent.parent / "app.py"
 
-        prev_db = os.environ.get("VPHISHING_CASE_DB_PATH")
+        prev_db = os.environ.get("VPHISHING_DB_PATH")
         prev_log = os.environ.get("VPHISHING_LOG_PATH")
-        os.environ["VPHISHING_CASE_DB_PATH"] = str(db_file)
+        os.environ["VPHISHING_DB_PATH"] = str(db_file)
         os.environ["VPHISHING_LOG_PATH"] = str(log_file)
         try:
             at = AppTest.from_file(app_path, default_timeout=10).run()
@@ -98,13 +100,96 @@ class TestStreamlitApp(unittest.TestCase):
             self.assertEqual(len(at.json), 1)
         finally:
             if prev_db is None:
-                os.environ.pop("VPHISHING_CASE_DB_PATH", None)
+                os.environ.pop("VPHISHING_DB_PATH", None)
             else:
-                os.environ["VPHISHING_CASE_DB_PATH"] = prev_db
+                os.environ["VPHISHING_DB_PATH"] = prev_db
             if prev_log is None:
                 os.environ.pop("VPHISHING_LOG_PATH", None)
             else:
                 os.environ["VPHISHING_LOG_PATH"] = prev_log
+
+    def test_production_authentication_is_mandatory(self) -> None:
+        db_file = self.tmp_path / "prod_cases.db"
+        log_file = self.tmp_path / "prod.log"
+        app_path = Path(__file__).resolve().parent.parent / "app.py"
+
+        prev_db = os.environ.get("VPHISHING_DB_PATH")
+        prev_log = os.environ.get("VPHISHING_LOG_PATH")
+        prev_env = os.environ.get("VPHISHING_ENV")
+        os.environ["VPHISHING_DB_PATH"] = str(db_file)
+        os.environ["VPHISHING_LOG_PATH"] = str(log_file)
+        os.environ["VPHISHING_ENV"] = "production"
+        try:
+            # 1. Missing OIDC secrets in production must fail closed (no dashboard access)
+            at_missing = AppTest.from_file(app_path, default_timeout=10).run()
+            self.assertFalse(at_missing.exception)
+            self.assertTrue(
+                any("Authentication is mandatory in production" in e.value for e in at_missing.error)
+            )
+            self.assertEqual(len(at_missing.sidebar.radio), 0)
+
+            # 2. Valid OIDC config but unauthenticated user must stay on sign-in gate
+            real_find_spec = importlib.util.find_spec
+            fake_auth_secrets = {
+                "client_id": "real-client-id",
+                "client_secret": "real-client-secret",
+                "cookie_secret": "real-long-random-cookie-secret",
+                "redirect_uri": "https://vphishing.onrender.com/oauth2callback",
+                "server_metadata_url": "https://accounts.google.com/.well-known/openid-configuration",
+                "allowed_analysts": ["soc.lead@example.com"],
+            }
+
+            def fake_find_spec(name, *args, **kwargs):
+                if name == "authlib":
+                    return MagicMock()
+                return real_find_spec(name, *args, **kwargs)
+
+            with (
+                patch("importlib.util.find_spec", side_effect=fake_find_spec),
+                patch("streamlit.runtime.secrets.Secrets.get", return_value=fake_auth_secrets),
+            ):
+                at_unauth = AppTest.from_file(app_path, default_timeout=10)
+                at_unauth.user = {"is_logged_in": False}
+                at_unauth.run()
+                self.assertFalse(at_unauth.exception)
+                self.assertTrue(any("Sign in with OIDC" in b.label for b in at_unauth.button))
+                self.assertEqual(len(at_unauth.sidebar.radio), 0)
+
+                # 3. Unauthorized email rejected by allowlist
+                at_denied = AppTest.from_file(app_path, default_timeout=10)
+                at_denied.user = {"is_logged_in": True, "email": "outsider@example.com", "name": "Outsider"}
+                at_denied.run()
+                self.assertFalse(at_denied.exception)
+                self.assertTrue(any("allowlist" in e.value for e in at_denied.error))
+                self.assertEqual(len(at_denied.sidebar.radio), 0)
+
+                # 4. Authorized SOC analyst granted access and identity recorded
+                sample_bytes = Path("samples/phishing/test_email.eml").read_bytes()
+                at_ok = AppTest.from_file(app_path, default_timeout=10)
+                at_ok.user = {"is_logged_in": True, "email": "soc.lead@example.com", "name": "SOC Lead"}
+                at_ok.run()
+                self.assertFalse(at_ok.exception)
+                at_ok.sidebar.radio(key="nav_page").set_value("Email Investigation").run()
+                at_ok.get("file_uploader")[0].upload("test_email.eml", sample_bytes).run()
+                at_ok.button(key="start_investigation_btn").click().run()
+                self.assertFalse(at_ok.exception)
+
+                cases = case_store.list_cases(db_path=db_file)
+                self.assertEqual(len(cases), 1)
+                self.assertEqual(cases[0]["analyst"], "soc.lead@example.com")
+        finally:
+            if prev_db is None:
+                os.environ.pop("VPHISHING_DB_PATH", None)
+            else:
+                os.environ["VPHISHING_DB_PATH"] = prev_db
+            if prev_log is None:
+                os.environ.pop("VPHISHING_LOG_PATH", None)
+            else:
+                os.environ["VPHISHING_LOG_PATH"] = prev_log
+            if prev_env is None:
+                os.environ.pop("VPHISHING_ENV", None)
+            else:
+                os.environ["VPHISHING_ENV"] = prev_env
 
 
 if __name__ == "__main__":

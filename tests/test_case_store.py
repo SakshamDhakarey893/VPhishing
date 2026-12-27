@@ -1,26 +1,21 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
-import sys
 import tempfile
 import unittest
 
 from contextlib import closing
 from pathlib import Path
 
-# Allow tests to import modules from src/
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-SRC_PATH = PROJECT_ROOT / "src"
-
-if str(SRC_PATH) not in sys.path:
-    sys.path.insert(0, str(SRC_PATH))
-
-from case_store import (
+from src.case_store import (
+    DEFAULT_DB_PATH,
     VALID_VERDICTS,
     build_structured_report,
     correlate_iocs,
     init_case_db,
+    is_production_environment,
     is_valid_domain,
     is_valid_ipv4,
     is_valid_sha256,
@@ -28,6 +23,7 @@ from case_store import (
     list_cases,
     get_case,
     list_all_iocs,
+    resolve_db_path,
     save_case,
     update_case_verdict,
     validate_uploaded_eml,
@@ -97,6 +93,7 @@ class TestVPhishingCaseStore(unittest.TestCase):
         case = get_case(case_id, self.db_path)
 
         self.assertIsNotNone(case)
+        assert case is not None
         self.assertEqual(case["filename"], "test_email.eml")
         self.assertEqual(case["risk_score"], 55)
         self.assertEqual(case["priority"], "HIGH")
@@ -140,6 +137,7 @@ class TestVPhishingCaseStore(unittest.TestCase):
         case = get_case(case_id, self.db_path)
 
         self.assertTrue(result)
+        assert case is not None
         self.assertEqual(case["verdict"], "Malicious")
         self.assertEqual(
             case["analyst_notes"],
@@ -235,11 +233,72 @@ class TestVPhishingCaseStore(unittest.TestCase):
         )
 
         case_rec = get_case(cid1, self.db_path)
+        assert case_rec is not None
         structured = build_structured_report(case_rec, db_path=self.db_path)
         self.assertEqual(structured["case_id"], cid1)
         self.assertEqual(structured["email_sender"], "security@example.com")
         self.assertEqual(structured["risk_score"], 55)
         self.assertTrue(structured["correlated_iocs"])
+
+    def test_vphishing_db_path_env_configuration(self):
+        """Verify VPHISHING_DB_PATH overrides the default SQLite path and creates parent dirs."""
+        prev_db = os.environ.get("VPHISHING_DB_PATH")
+        prev_case_db = os.environ.get("VPHISHING_CASE_DB_PATH")
+        try:
+            os.environ.pop("VPHISHING_DB_PATH", None)
+            os.environ.pop("VPHISHING_CASE_DB_PATH", None)
+            self.assertEqual(resolve_db_path(), DEFAULT_DB_PATH)
+
+            custom_db = Path(self.temp_dir.name) / "render_mount" / "var_data" / "vphishing_cases.db"
+            os.environ["VPHISHING_DB_PATH"] = str(custom_db)
+            self.assertEqual(resolve_db_path(), custom_db.resolve())
+
+            cid = save_case(
+                report=self.sample_report,
+                safe_filename="render_env.eml",
+                email_sha256="c" * 64,
+                analyst="render-analyst",
+                external_intel_enabled=False,
+            )
+            self.assertTrue(custom_db.exists())
+            loaded = get_case(cid)
+            assert loaded is not None
+            self.assertEqual(loaded["analyst"], "render-analyst")
+            self.assertEqual(len(list_cases()), 1)
+        finally:
+            if prev_db is None:
+                os.environ.pop("VPHISHING_DB_PATH", None)
+            else:
+                os.environ["VPHISHING_DB_PATH"] = prev_db
+            if prev_case_db is None:
+                os.environ.pop("VPHISHING_CASE_DB_PATH", None)
+            else:
+                os.environ["VPHISHING_CASE_DB_PATH"] = prev_case_db
+
+    def test_production_environment_detection(self):
+        """Verify RENDER and VPHISHING_ENV production flags."""
+        prev_render = os.environ.get("RENDER")
+        prev_env = os.environ.get("VPHISHING_ENV")
+        try:
+            os.environ.pop("RENDER", None)
+            os.environ.pop("VPHISHING_ENV", None)
+            self.assertFalse(is_production_environment())
+
+            os.environ["RENDER"] = "true"
+            self.assertTrue(is_production_environment())
+
+            os.environ.pop("RENDER", None)
+            os.environ["VPHISHING_ENV"] = "production"
+            self.assertTrue(is_production_environment())
+        finally:
+            if prev_render is None:
+                os.environ.pop("RENDER", None)
+            else:
+                os.environ["RENDER"] = prev_render
+            if prev_env is None:
+                os.environ.pop("VPHISHING_ENV", None)
+            else:
+                os.environ["VPHISHING_ENV"] = prev_env
 
 
 if __name__ == "__main__":

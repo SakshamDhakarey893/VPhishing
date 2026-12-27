@@ -1,0 +1,33 @@
+# Render Blueprint for VPhishing SOC Platform
+# IMPORTANT:
+# 1. VPhishing enforces mandatory OIDC authentication when VPHISHING_ENV=production or RENDER=true.
+# 2. Before exposing this service, add a Render Secret File at ".streamlit/secrets.toml"
+#    (copied from .streamlit/secrets.toml.example with real OIDC client_id, client_secret,
+#    cookie_secret, and redirect_uri = "https://<your-service>.onrender.com/oauth2callback").
+# 3. Without valid OIDC configuration, the dashboard fails closed and blocks all access.
+
+services:
+  - type: web
+    name: vphishing-soc
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
+    healthCheckPath: /_stcore/health
+    disk:
+      name: vphishing-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7
+      - key: VPHISHING_ENV
+        value: production
+      - key: VPHISHING_DB_PATH
+        value: /var/data/vphishing_cases.db
+      - key: VPHISHING_LOG_PATH
+        value: /var/data/logs/vphishing.log
+      - key: VT_API_KEY
+        sync: false
+      - key: URLSCAN_API_KEY
+        sync: false

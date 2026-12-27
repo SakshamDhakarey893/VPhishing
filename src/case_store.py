@@ -85,18 +85,40 @@ def is_valid_url(value: str | None) -> bool:
     return parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname)
 
 
-def _resolve_log_path(log_path: Path | None = None) -> Path:
+def is_production_environment() -> bool:
+    """Return True when running on Render or with production/mandatory auth flags."""
+    render_flag = (os.getenv("RENDER") or "").strip().lower()
+    env_name = (os.getenv("VPHISHING_ENV") or "").strip().lower()
+    require_auth = (os.getenv("VPHISHING_REQUIRE_AUTH") or "").strip().lower()
+    return (
+        render_flag in {"1", "true", "yes"}
+        or env_name == "production"
+        or require_auth in {"1", "true", "yes"}
+    )
+
+
+def resolve_log_path(log_path: Path | None = None) -> Path:
+    """Resolve the log file path from argument, VPHISHING_LOG_PATH, or default."""
     if log_path is not None:
         return Path(log_path)
-    env_path = os.getenv("VPHISHING_LOG_PATH")
-    return Path(env_path) if env_path else DEFAULT_LOG_PATH
+    env_path = (os.getenv("VPHISHING_LOG_PATH") or "").strip()
+    return Path(env_path).expanduser().resolve() if env_path else DEFAULT_LOG_PATH
+
+
+def resolve_db_path(db_path: Path | None = None) -> Path:
+    """Resolve SQLite path from argument, VPHISHING_DB_PATH, VPHISHING_CASE_DB_PATH, or default."""
+    if db_path is not None:
+        return Path(db_path)
+    env_path = (os.getenv("VPHISHING_DB_PATH") or os.getenv("VPHISHING_CASE_DB_PATH") or "").strip()
+    return Path(env_path).expanduser().resolve() if env_path else DEFAULT_DB_PATH
+
+
+def _resolve_log_path(log_path: Path | None = None) -> Path:
+    return resolve_log_path(log_path)
 
 
 def _resolve_db_path(db_path: Path | None = None) -> Path:
-    if db_path is not None:
-        return Path(db_path)
-    env_path = os.getenv("VPHISHING_CASE_DB_PATH")
-    return Path(env_path) if env_path else DEFAULT_DB_PATH
+    return resolve_db_path(db_path)
 
 
 def get_logger(log_path: Path | None = None) -> logging.Logger:

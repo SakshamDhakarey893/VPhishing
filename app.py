@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import tempfile
@@ -25,8 +26,10 @@ from case_store import (  # noqa: E402
     get_case,
     get_logger,
     init_case_db,
+    is_production_environment,
     list_all_iocs,
     list_cases,
+    resolve_db_path,
     sanitize_csv_cell,
     save_case,
     update_case_verdict,
@@ -45,21 +48,62 @@ st.set_page_config(
 )
 
 
+_OIDC_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "your-oidc-client-id",
+        "your-oidc-client-secret",
+        "replace-with-a-long-random-secret",
+        "xxx",
+    }
+)
+
+
+def _has_real_oidc_value(value: Any) -> bool:
+    """Return True if an OIDC configuration field is non-empty and not a placeholder."""
+    return bool(value and str(value).strip().lower() not in _OIDC_PLACEHOLDERS)
+
+
 def _is_oidc_configured() -> bool:
-    """Return True when Streamlit OIDC [auth] secrets are configured."""
-    secrets_file = PROJECT_ROOT / ".streamlit" / "secrets.toml"
-    if not secrets_file.exists():
+    """Return True when Authlib and non-placeholder Streamlit OIDC [auth] secrets are present."""
+    if importlib.util.find_spec("authlib") is None:
         return False
+
     try:
         auth_cfg = st.secrets.get("auth", {})
-        return bool(auth_cfg and auth_cfg.get("client_id") and auth_cfg.get("redirect_uri"))
     except Exception:
         return False
 
+    if not auth_cfg:
+        return False
+
+    required_fields = (
+        "client_id",
+        "client_secret",
+        "cookie_secret",
+        "redirect_uri",
+        "server_metadata_url",
+    )
+    return all(_has_real_oidc_value(auth_cfg.get(field)) for field in required_fields)
+
 
 def _enforce_access_control() -> str:
-    """Enforce OIDC authentication when configured, or local workstation attribution."""
-    if _is_oidc_configured():
+    """Enforce mandatory OIDC in production, or optional OIDC / local handle in dev."""
+    production = is_production_environment()
+    oidc_ready = _is_oidc_configured()
+
+    if production and not oidc_ready:
+        logger.error("Production startup blocked: OIDC authentication is not configured.")
+        st.title("VPhishing — Configuration Required", anchor=False)
+        st.error(
+            "Authentication is mandatory in production. Configure OIDC [auth] settings "
+            "in .streamlit/secrets.toml and ensure streamlit[auth] (Authlib) is installed "
+            "before exposing this service.",
+            title="Authentication configuration required",
+        )
+        st.stop()
+
+    if oidc_ready:
         if not getattr(st.user, "is_logged_in", False):
             st.title("VPhishing sign-in", anchor=False)
             st.info(
@@ -70,17 +114,17 @@ def _enforce_access_control() -> str:
                 st.login()
             st.stop()
 
-        user_email = str(getattr(st.user, "email", "") or "").lower()
-        user_name = str(getattr(st.user, "name", "") or user_email or "authenticated-analyst")
+        user_email = str(getattr(st.user, "email", "") or "").strip().lower()
+        user_name = str(getattr(st.user, "name", "") or user_email or "authenticated-analyst").strip()
         try:
             allowed = [
-                str(a).lower() for a in st.secrets.get("auth", {}).get("allowed_analysts", [])
+                str(a).strip().lower() for a in st.secrets.get("auth", {}).get("allowed_analysts", [])
             ]
         except Exception:
             allowed = []
 
         if allowed and user_email not in allowed:
-            logger.warning("Unauthorized access attempt denied for user=%s", user_email)
+            logger.warning("Unauthorized access attempt denied for user=%s", user_email or "unknown")
             st.error(
                 "Your account is not listed in the authorized SOC analysts allowlist.",
                 title="Access denied",
@@ -95,9 +139,10 @@ def _enforce_access_control() -> str:
                 st.logout()
         return user_email or user_name
 
+    # Local workstation development mode only (unreachable in production)
     st.session_state.setdefault("analyst_handle", "local-analyst")
     with st.sidebar:
-        st.caption("Access mode: Localhost workstation (`127.0.0.1`)")
+        st.caption("Access mode: Localhost development (`127.0.0.1`)")
         handle = st.text_input(
             "Analyst handle",
             key="analyst_handle",
@@ -108,17 +153,18 @@ def _enforce_access_control() -> str:
 
 
 @st.cache_data(ttl=10)
-def cached_list_cases() -> list[dict[str, Any]]:
-    return list_cases(limit=500)
+def cached_list_cases(db_path_key: str) -> list[dict[str, Any]]:
+    return list_cases(limit=500, db_path=Path(db_path_key))
 
 
 @st.cache_data(ttl=10)
-def cached_get_case(case_id: str) -> dict[str, Any] | None:
-    return get_case(case_id)
+def cached_get_case(case_id: str, db_path_key: str) -> dict[str, Any] | None:
+    return get_case(case_id, db_path=Path(db_path_key))
 
 
 @st.cache_data(ttl=10)
 def cached_list_iocs(
+    db_path_key: str,
     case_id: str = "All cases",
     ioc_type: str = "All types",
     reputation: str = "All reputations",
@@ -129,12 +175,13 @@ def cached_list_iocs(
         ioc_type=ioc_type,
         reputation=reputation,
         search=search,
+        db_path=Path(db_path_key),
     )
 
 
 @st.cache_data(ttl=10)
-def cached_correlate_iocs(case_id: str | None = None) -> list[dict[str, Any]]:
-    return correlate_iocs(case_id=case_id)
+def cached_correlate_iocs(db_path_key: str, case_id: str | None = None) -> list[dict[str, Any]]:
+    return correlate_iocs(case_id=case_id, db_path=Path(db_path_key))
 
 
 def _render_bar_chart(df: pd.DataFrame, title: str, icon: str, alt: str) -> None:
@@ -185,7 +232,8 @@ with st.sidebar:
     st.caption(f"Max upload: {MAX_EML_SIZE_BYTES // (1024 * 1024)} MB (.eml only)")
     st.caption("Static inspection only; raw uploads are never retained.")
 
-all_cases = cached_list_cases()
+active_db_key = str(resolve_db_path())
+all_cases = cached_list_cases(active_db_key)
 if all_cases and (
     not st.session_state.selected_case_id
     or not any(c["case_id"] == st.session_state.selected_case_id for c in all_cases)
@@ -205,7 +253,7 @@ if page == "Dashboard":
             title="No cases recorded",
         )
     else:
-        all_iocs = cached_list_iocs()
+        all_iocs = cached_list_iocs(active_db_key)
         unique_ioc_count = len({(r["ioc_type"], r["ioc_value"]) for r in all_iocs})
         total_cases = len(all_cases)
         pending_cnt = sum(1 for c in all_cases if c["verdict"] == "Pending analyst review")
@@ -379,7 +427,7 @@ if page == "Dashboard":
             format_func=lambda cid: case_labels.get(cid, cid),
             key="selected_case_id",
         )
-        case_record = cached_get_case(selected_id)
+        case_record = cached_get_case(selected_id, active_db_key)
 
         if case_record:
             report = case_record["report"]
@@ -509,7 +557,7 @@ if page == "Dashboard":
                         alt="Static attachment metadata, SHA-256 hashes, and VirusTotal status",
                     )
 
-            case_corr = cached_correlate_iocs(case_id=selected_id)
+            case_corr = cached_correlate_iocs(active_db_key, case_id=selected_id)
             with st.card("Cross-case IOC correlation", icon=":material/hub:"):
                 if case_corr:
                     corr_df = pd.DataFrame(case_corr)[
@@ -682,7 +730,7 @@ elif page == "IOC Tracker":
         rep_filter = f3.selectbox("Reputation", rep_filter_opts, key="ioc_rep_filter")
         search_ioc = f4.text_input("Search IOC", key="ioc_search_input", placeholder="domain, URL, hash...")
 
-        ioc_rows = cached_list_iocs(case_filter, type_filter, rep_filter, search_ioc)
+        ioc_rows = cached_list_iocs(active_db_key, case_filter, type_filter, rep_filter, search_ioc)
         if not ioc_rows:
             st.info("No IOCs match the current filters.")
         else:
@@ -729,7 +777,7 @@ elif page == "IOC Tracker":
                 icon=":material/download:",
             )
 
-        correlations = cached_correlate_iocs()
+        correlations = cached_correlate_iocs(active_db_key)
         with st.card("Cross-case IOC correlations (repeated indicators)", icon=":material/hub:"):
             if correlations:
                 corr_df = pd.DataFrame(correlations)[
@@ -768,7 +816,7 @@ elif page == "Reports":
             options=case_options,
             key="report_case_select",
         )
-        case_record = cached_get_case(selected_id)
+        case_record = cached_get_case(selected_id, active_db_key)
         if case_record:
             structured = build_structured_report(case_record)
             st.write(
