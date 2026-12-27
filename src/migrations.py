@@ -12,7 +12,7 @@ from typing import Any
 DEFAULT_LOCAL_ORG_ID = "org_local_default"
 DEFAULT_LOCAL_ORG_SLUG = "local-default"
 DEFAULT_LOCAL_ORG_NAME = "Local Workspace"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SQLITE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -68,6 +68,9 @@ SQLITE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         filename TEXT NOT NULL,
         email_sha256 TEXT NOT NULL,
         sender TEXT NOT NULL,
+        email_subject TEXT NOT NULL DEFAULT '',
+        case_status TEXT NOT NULL DEFAULT 'Open',
+        assigned_analyst TEXT NOT NULL DEFAULT '',
         risk_score INTEGER NOT NULL,
         priority TEXT NOT NULL,
         verdict TEXT NOT NULL,
@@ -108,6 +111,32 @@ SQLITE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         details_json TEXT NOT NULL DEFAULT '{}',
         FOREIGN KEY(organization_id) REFERENCES organizations(id),
         FOREIGN KEY(actor_user_id) REFERENCES users(id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS organization_invitations (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('organization_admin', 'analyst', 'viewer')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected', 'revoked')),
+        invited_by_user_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(organization_id, email),
+        FOREIGN KEY(organization_id) REFERENCES organizations(id) ON DELETE CASCADE,
+        FOREIGN KEY(invited_by_user_id) REFERENCES users(id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_preferences (
+        user_id TEXT PRIMARY KEY,
+        default_date_range TEXT NOT NULL DEFAULT 'All time',
+        timezone_name TEXT NOT NULL DEFAULT 'UTC',
+        email_alerts_enabled INTEGER NOT NULL DEFAULT 0,
+        high_risk_alerts_only INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )
     """,
 )
@@ -164,6 +193,9 @@ POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
         filename TEXT NOT NULL,
         email_sha256 TEXT NOT NULL,
         sender TEXT NOT NULL,
+        email_subject TEXT NOT NULL DEFAULT '',
+        case_status TEXT NOT NULL DEFAULT 'Open',
+        assigned_analyst TEXT NOT NULL DEFAULT '',
         risk_score INTEGER NOT NULL,
         priority TEXT NOT NULL,
         verdict TEXT NOT NULL,
@@ -207,6 +239,30 @@ POSTGRES_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_cases_org_verdict ON cases(organization_id, verdict)",
     "CREATE INDEX IF NOT EXISTS idx_case_iocs_org_ioc ON case_iocs(organization_id, ioc_type, ioc_value)",
     "CREATE INDEX IF NOT EXISTS idx_audit_logs_org_created ON audit_logs(organization_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS organization_invitations (
+        id TEXT PRIMARY KEY,
+        organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('organization_admin', 'analyst', 'viewer')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'rejected', 'revoked')),
+        invited_by_user_id TEXT REFERENCES users(id),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(organization_id, email)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS user_preferences (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        default_date_range TEXT NOT NULL DEFAULT 'All time',
+        timezone_name TEXT NOT NULL DEFAULT 'UTC',
+        email_alerts_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        high_risk_alerts_only BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_org_invites_email_status ON organization_invitations(LOWER(email), status)",
 )
 
 
@@ -265,16 +321,27 @@ def apply_sqlite_migrations(conn: sqlite3.Connection) -> None:
                 ),
             )
 
-        # Safe additive migration for legacy v1 cases table
+        # Safe additive migration for legacy v1/v2 cases table
         case_cols = _sqlite_columns(conn, "cases")
         case_additions = {
             "organization_id": f"TEXT NOT NULL DEFAULT '{DEFAULT_LOCAL_ORG_ID}'",
             "created_by_user_id": "TEXT",
             "last_reviewed_by_user_id": "TEXT",
+            "email_subject": "TEXT NOT NULL DEFAULT ''",
+            "case_status": "TEXT NOT NULL DEFAULT 'Open'",
+            "assigned_analyst": "TEXT NOT NULL DEFAULT ''",
         }
         for col_name, col_def in case_additions.items():
             if col_name not in case_cols:
                 conn.execute(f"ALTER TABLE cases ADD COLUMN {col_name} {col_def}")
+        if "case_status" not in case_cols:
+            conn.execute(
+                "UPDATE cases SET case_status = 'Closed' WHERE verdict != 'Pending analyst review'"
+            )
+        if "assigned_analyst" not in case_cols:
+            conn.execute(
+                "UPDATE cases SET assigned_analyst = analyst WHERE assigned_analyst = ''"
+            )
 
         # Safe additive migration for legacy v1 case_iocs table
         ioc_cols = _sqlite_columns(conn, "case_iocs")
@@ -333,11 +400,47 @@ def apply_sqlite_migrations(conn: sqlite3.Connection) -> None:
             conn.isolation_level = prev_isolation
 
 
+def _first_col(row: Any) -> Any:
+    """Read the first column value from either a tuple row or a dict_row."""
+    if isinstance(row, dict):
+        return next(iter(row.values()), None)
+    return row[0]
+
+
 def apply_postgres_migrations(conn: Any) -> None:
-    """Create PostgreSQL multi-tenant schema and indexes idempotently."""
+    """Create PostgreSQL multi-tenant schema and indexes idempotently without unnecessary locks."""
+    # Fast read-only exit when schema is already at SCHEMA_VERSION (avoids AccessExclusiveLock deadlocks)
+    tbl_row = conn.execute(
+        "SELECT to_regclass('public.schema_migrations')"
+    ).fetchone()
+    if tbl_row and _first_col(tbl_row) is not None:
+        ver_row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        if ver_row and int(_first_col(ver_row) or 0) >= SCHEMA_VERSION:
+            return
+
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for stmt in POSTGRES_SCHEMA_STATEMENTS:
         conn.execute(stmt)
+
+    # Check existing columns before running ALTER TABLE so no unnecessary AccessExclusiveLock is taken
+    existing_cols = {
+        str(row["column_name"] if isinstance(row, dict) else row[0])
+        for row in conn.execute(
+            """
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'cases'
+            """
+        ).fetchall()
+    }
+    v3_case_cols = {
+        "email_subject": "TEXT NOT NULL DEFAULT ''",
+        "case_status": "TEXT NOT NULL DEFAULT 'Open'",
+        "assigned_analyst": "TEXT NOT NULL DEFAULT ''",
+    }
+    for col_name, col_def in v3_case_cols.items():
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE cases ADD COLUMN {col_name} {col_def}")
 
     conn.execute(
         """

@@ -413,8 +413,9 @@ class TestMultitenantSecurityRegression(unittest.TestCase):
                 }
                 at_an.run()
                 self.assertFalse(at_an.exception)
-                self.assertNotIn("Organization Admin", list(at_an.sidebar.radio(key="nav_page").options))
-                self.assertNotIn("Audit Logs", list(at_an.sidebar.radio(key="nav_page").options))
+                an_nav = [opt.split("  ", 1)[-1] for opt in at_an.sidebar.radio(key="nav_page").options]
+                self.assertNotIn("Organization Admin", an_nav)
+                self.assertNotIn("Audit Logs", an_nav)
                 self.assertTrue(any("alpha_vis.eml" in opt for opt in at_an.selectbox(key="selected_case_id").options))
                 self.assertFalse(any("beta_hidden.eml" in opt for opt in at_an.selectbox(key="selected_case_id").options))
 
@@ -422,7 +423,8 @@ class TestMultitenantSecurityRegression(unittest.TestCase):
                 update_organization_member_role(ctx_a_admin, self.u_a_analyst["id"], "viewer", db_path=self.db_path)
                 at_an.run()
                 self.assertFalse(at_an.exception)
-                self.assertNotIn("Email Investigation", list(at_an.sidebar.radio(key="nav_page").options))
+                demoted_nav = [opt.split("  ", 1)[-1] for opt in at_an.sidebar.radio(key="nav_page").options]
+                self.assertNotIn("Email Investigation", demoted_nav)
                 self.assertTrue(any("Read-only access" in i.value for i in at_an.info))
 
                 # When unauthenticated (logged-out state), tenant session keys are cleared

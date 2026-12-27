@@ -25,15 +25,19 @@ from src.case_store import (
     create_organization,
     create_organization_as_platform_admin,
     get_case,
+    get_org_analyst_activity,
+    get_platform_organizations_overview,
     init_case_db,
     list_all_iocs,
     list_audit_logs,
     list_audit_logs_authorized,
     list_cases,
     list_organization_members,
+    list_unassigned_users_as_platform_admin,
     remove_organization_member,
     save_case,
     update_case_verdict,
+    update_organization_as_platform_admin,
     update_organization_member_role,
     update_organization_settings,
     upsert_user,
@@ -468,7 +472,9 @@ class TestPhase4RbacAndTenantIsolation(unittest.TestCase):
                 }
                 at_v.run()
                 self.assertFalse(at_v.exception)
-                viewer_nav = list(at_v.sidebar.radio(key="nav_page").options)
+                viewer_nav = [
+                    opt.split("  ", 1)[-1] for opt in at_v.sidebar.radio(key="nav_page").options
+                ]
                 self.assertEqual(viewer_nav, ["Dashboard", "IOC Tracker", "Reports"])
                 self.assertTrue(any("Read-only access" in i.value for i in at_v.info))
                 self.assertTrue(
@@ -505,7 +511,9 @@ class TestPhase4RbacAndTenantIsolation(unittest.TestCase):
                 self.assertFalse(any(case_a_scoped in opt for opt in opts_b))
 
                 # In Org B, multi-org user is organization_admin -> sees Admin & Audit tabs
-                multi_b_nav = list(at_m.sidebar.radio(key="nav_page").options)
+                multi_b_nav = [
+                    opt.split("  ", 1)[-1] for opt in at_m.sidebar.radio(key="nav_page").options
+                ]
                 self.assertIn("Organization Admin", multi_b_nav)
                 self.assertIn("Audit Logs", multi_b_nav)
                 at_m.sidebar.radio(key="nav_page").set_value("Audit Logs").run()
@@ -568,6 +576,76 @@ class TestPhase4RbacAndTenantIsolation(unittest.TestCase):
                 os.environ.pop("DATABASE_URL", None)
             else:
                 os.environ["DATABASE_URL"] = prev_url
+
+    def test_admin_dashboard_queries_rbac_and_tenant_isolation(self) -> None:
+        """Verify pending queue, analyst activity, and multi-org platform queries enforce RBAC."""
+        ctx_plat = self._ctx(self.u_plat, self.org_a["id"])
+        ctx_admin_a = self._ctx(self.u_admin_a, self.org_a["id"])
+        ctx_analyst = self._ctx(self.u_analyst_a, self.org_a["id"])
+
+        pending_user = upsert_user(
+            "auth0|pending-1", "pending.user@example.com", "Pending User", db_path=self.db_path
+        )
+        # Create one case in Org A created & reviewed by Org A analyst
+        case_a = save_case(
+            self.sample_report,
+            "org_a_act.eml",
+            "a" * 64,
+            ctx_analyst.email,
+            False,
+            db_path=self.db_path,
+            organization_id=self.org_a["id"],
+            created_by_user_id=ctx_analyst.user_id,
+            auth_context=ctx_analyst,
+        )
+        update_case_verdict(
+            case_a,
+            "Suspicious",
+            "Reviewed",
+            ctx_analyst.email,
+            db_path=self.db_path,
+            organization_id=self.org_a["id"],
+            reviewer_user_id=ctx_analyst.user_id,
+            auth_context=ctx_analyst,
+        )
+
+        # 1. Pending users queue: platform_admin allowed, org_admin/analyst denied
+        pending = list_unassigned_users_as_platform_admin(ctx_plat, db_path=self.db_path)
+        self.assertEqual([u["email"] for u in pending], [pending_user["email"]])
+        with self.assertRaises(AuthorizationError):
+            list_unassigned_users_as_platform_admin(ctx_admin_a, db_path=self.db_path)
+        with self.assertRaises(AuthorizationError):
+            list_unassigned_users_as_platform_admin(ctx_analyst, db_path=self.db_path)
+
+        # 2. Analyst workload summary: scoped to active org and denies analyst/viewer
+        activity = get_org_analyst_activity(ctx_admin_a, db_path=self.db_path)
+        self.assertTrue(activity)
+        self.assertNotIn("email", activity[0])
+        by_name = {r["display_name"]: r for r in activity}
+        self.assertEqual(by_name[ctx_analyst.display_name]["cases_investigated"], 1)
+        self.assertEqual(by_name[ctx_analyst.display_name]["verdicts_reviewed"], 1)
+        with self.assertRaises(AuthorizationError):
+            get_org_analyst_activity(ctx_analyst, db_path=self.db_path)
+
+        # 3. Platform multi-org overview and policy updates: platform_admin only
+        overview = get_platform_organizations_overview(ctx_plat, db_path=self.db_path)
+        ov_map = {o["id"]: o for o in overview}
+        self.assertEqual(ov_map[self.org_a["id"]]["case_count"], 1)
+        self.assertGreaterEqual(ov_map[self.org_a["id"]]["member_count"], 1)
+        updated_org = update_organization_as_platform_admin(
+            ctx_plat,
+            self.org_b["id"],
+            allow_external_intel=True,
+            is_active=True,
+            db_path=self.db_path,
+        )
+        self.assertTrue(bool(updated_org["allow_external_intel"]))
+        with self.assertRaises(AuthorizationError):
+            get_platform_organizations_overview(ctx_admin_a, db_path=self.db_path)
+        with self.assertRaises(AuthorizationError):
+            update_organization_as_platform_admin(
+                ctx_admin_a, self.org_b["id"], allow_external_intel=False, db_path=self.db_path
+            )
 
 
 if __name__ == "__main__":

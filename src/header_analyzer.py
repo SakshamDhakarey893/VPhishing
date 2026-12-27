@@ -70,11 +70,16 @@ def analyze_headers(email_file):
     ]
 
     from_address = str(message.get("From", ""))
+    recipient_address = str(message.get("To", ""))
+    subject = str(message.get("Subject", ""))
+    date_header = str(message.get("Date", ""))
+    reply_to = str(message.get("Reply-To", ""))
     return_path = str(message.get("Return-Path", ""))
     message_id = str(message.get("Message-ID", ""))
 
     from_domain = get_domain(from_address)
     return_domain = get_domain(return_path)
+    reply_to_domain = get_domain(reply_to)
 
     # Extract Received headers
     received_headers = [
@@ -126,6 +131,11 @@ def analyze_headers(email_file):
     # Prepare results
     result = {
         "sender": from_address,
+        "recipient": recipient_address,
+        "subject": subject,
+        "date": date_header,
+        "reply_to": reply_to,
+        "reply_to_domain": reply_to_domain,
         "from_domain": from_domain,
         "return_path": return_path,
         "return_path_domain": return_domain,

@@ -86,10 +86,14 @@ class TestStreamlitApp(unittest.TestCase):
                 at.button(key="start_investigation_btn").click().run()
                 self.assertFalse(at.exception)
                 self.assertTrue(any("Investigation saved under CASE-" in s.value for s in at.success))
+                self.assertTrue(any("Review in Dashboard" in b.label for b in at.button))
 
-                at.sidebar.radio(key="nav_page").set_value("Dashboard").run()
+                # Jump directly from Email Investigation to Dashboard via the button callback
+                at.button(key="jump_to_dashboard_btn").click().run()
                 self.assertFalse(at.exception)
+                self.assertEqual(at.sidebar.radio(key="nav_page").value, "Dashboard")
                 self.assertGreaterEqual(len(at.echarts_chart), 3)
+                self.assertGreaterEqual(len(at.tabs), 5)
                 at.selectbox(key="verdict_select").select("Suspicious")
                 at.text_area(key="verdict_notes_input").set_value("Verified synthetic phishing sample")
                 at.form_submit_button[0].click().run()
@@ -102,10 +106,11 @@ class TestStreamlitApp(unittest.TestCase):
                 at.sidebar.radio(key="nav_page").set_value("IOC Tracker").run()
                 self.assertFalse(at.exception)
                 self.assertGreaterEqual(len(at.dataframe), 1)
+                self.assertGreaterEqual(len(at.metric), 4)
 
                 at.sidebar.radio(key="nav_page").set_value("Reports").run()
                 self.assertFalse(at.exception)
-                self.assertEqual(len(at.get("download_button")), 2)
+                self.assertEqual(len(at.get("download_button")), 4)
                 self.assertEqual(len(at.json), 1)
         finally:
             if prev_db is None:
@@ -189,7 +194,7 @@ class TestStreamlitApp(unittest.TestCase):
                 at_unauth.user = {"is_logged_in": False}
                 at_unauth.run()
                 self.assertFalse(at_unauth.exception)
-                self.assertTrue(any("Sign in with OIDC" in b.label for b in at_unauth.button))
+                self.assertTrue(any("Continue with Auth0" in b.label for b in at_unauth.button))
                 self.assertEqual(len(at_unauth.sidebar.radio), 0)
 
                 # 3. Unverified email rejected

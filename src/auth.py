@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 try:
     from src.case_store import (
         DEFAULT_LOCAL_ORG_ID,
+        accept_pending_invitations_for_user,
         assign_membership,
         create_organization,
         get_organization,
@@ -33,6 +34,7 @@ try:
 except ImportError:
     from case_store import (
         DEFAULT_LOCAL_ORG_ID,
+        accept_pending_invitations_for_user,
         assign_membership,
         create_organization,
         get_organization,
@@ -189,6 +191,40 @@ def validate_oidc_claims(
     return True, ""
 
 
+def check_oidc_discovery_reachable(
+    auth_secrets: Mapping[str, Any] | None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Read-only check verifying Auth0 OIDC discovery metadata and JWKS URI are reachable."""
+    cfg = auth_secrets or {}
+    provider_cfg = cfg.get("auth0") if isinstance(cfg.get("auth0"), Mapping) else cfg
+    metadata_url = str(provider_cfg.get("server_metadata_url") or "").strip()
+    if not has_real_oidc_value(metadata_url):
+        return {"reachable": False, "reason": "server_metadata_url is not configured."}
+    if not metadata_url.lower().startswith("https://"):
+        return {"reachable": False, "reason": "server_metadata_url must use HTTPS."}
+    try:
+        import requests
+
+        resp = requests.get(metadata_url, timeout=timeout)
+        if resp.status_code != 200:
+            return {"reachable": False, "reason": f"Discovery endpoint returned HTTP {resp.status_code}."}
+        data = resp.json()
+        jwks_uri = str(data.get("jwks_uri") or "")
+        issuer = str(data.get("issuer") or "")
+        jwks_ok = False
+        if jwks_uri.lower().startswith("https://"):
+            jwks_resp = requests.get(jwks_uri, timeout=timeout)
+            jwks_ok = jwks_resp.status_code == 200 and bool(jwks_resp.json().get("keys"))
+        return {
+            "reachable": True,
+            "issuer": issuer,
+            "jwks_reachable": jwks_ok,
+        }
+    except Exception as exc:
+        return {"reachable": False, "reason": f"Discovery check failed ({exc.__class__.__name__})."}
+
+
 def resolve_oidc_auth_context(
     user_info: Mapping[str, Any],
     auth_secrets: Mapping[str, Any] | None = None,
@@ -255,6 +291,19 @@ def resolve_oidc_auth_context(
         return None, "Your VPhishing account is disabled. Contact your administrator."
 
     is_platform_admin = bool(user.get("is_platform_admin")) or (email in platform_admin_emails)
+
+    # Auto-accept any pending admin-created organization invitations for this verified email
+    accepted_invites = accept_pending_invitations_for_user(user["id"], email, db_path=db_path)
+    if accepted_invites:
+        record_audit_event(
+            action="org_invitation_accepted",
+            actor_email=email,
+            actor_user_id=user["id"],
+            resource_type="invitation",
+            outcome="success",
+            details={"accepted_count": accepted_invites},
+            db_path=db_path,
+        )
 
     # Reject outsiders early when a single-tenant allowlist is configured and user has no DB memberships
     memberships = list_user_memberships(user["id"], db_path=db_path)
