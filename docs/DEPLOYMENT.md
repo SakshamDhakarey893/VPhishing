@@ -54,29 +54,32 @@ streamlit run app.py
 
 ---
 
-## 3. Render Deployment Guide (Production Configuration)
+## 3. Render Deployment Guide (Free-Tier Demonstration Configuration)
 
-VPhishing includes a [`render.yaml`](../render.yaml) Blueprint configured for Render Web Services with persistent disk storage and mandatory authentication.
+VPhishing includes a [`render.yaml`](../render.yaml) Blueprint configured for a **Render Free** Web Service demonstration with mandatory fail-closed OIDC authentication and no paid compute plan or persistent disk.
+
+> **Warning — Render Free Ephemeral Storage & Sleep Behavior:**
+> Render's `free` Web Service plan **does not include a persistent disk** and automatically **puts inactive services to sleep**. Whenever the service sleeps, spins down, restarts, or redeploys, the container's local filesystem is reset and **all SQLite database files, saved cases, IOCs, and logs stored on Render Free will be permanently lost**. Treat Render Free strictly as a temporary demonstration environment, and export important reports/CSVs before idle timeouts.
 
 ### Build & Start Commands
+- **Plan:** `free`
 - **Build Command:** `pip install -r requirements.txt`
 - **Start Command:**
   ```bash
   streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
   ```
 
-### Persistent Disk & Database Path
-- **Mount Path:** `/var/data` (1 GB+ Render Disk, requires a paid Render instance tier such as `starter`)
-- **Database Path (`VPHISHING_DB_PATH`):** `/var/data/vphishing_cases.db`
-- **Log Path (`VPHISHING_LOG_PATH`):** `/var/data/logs/vphishing.log`
-- **Important:** Never upload or copy your local `data/vphishing_cases.db` to Git or Render; VPhishing automatically creates `/var/data/vphishing_cases.db` on startup when `VPHISHING_DB_PATH` is configured.
+### Configurable SQLite Database Path (Temporary on Render Free)
+- **Database Path (`VPHISHING_DB_PATH`):** `/tmp/vphishing/vphishing_cases.db` in [`render.yaml`](../render.yaml) (or unset to use the container's temporary `data/vphishing_cases.db` path).
+- **Log Path (`VPHISHING_LOG_PATH`):** `/tmp/vphishing/vphishing.log` in [`render.yaml`](../render.yaml).
+- **Important:** Never upload or copy your local `data/vphishing_cases.db` to Git or Render. On Render Free, SQLite case management still functions per live session/instance lifetime using `VPHISHING_DB_PATH`, but the data is temporary and vanishes when the container sleeps or restarts. Local analyst workstations continue preserving `data/vphishing_cases.db` when `VPHISHING_DB_PATH` is unset.
 
 ### Required Environment Variables in Render
 | Variable | Value / Setting | Notes |
 |---|---|---|
-| `VPHISHING_ENV` | `production` | Forces mandatory OIDC authentication (no unauthenticated fallback) |
-| `VPHISHING_DB_PATH` | `/var/data/vphishing_cases.db` | Stores SQLite cases and IOCs on Render's persistent disk |
-| `VPHISHING_LOG_PATH` | `/var/data/logs/vphishing.log` | Persists rotating operational/audit logs |
+| `VPHISHING_ENV` | `production` | Forces mandatory fail-closed OIDC authentication (no unauthenticated fallback) |
+| `VPHISHING_DB_PATH` | `/tmp/vphishing/vphishing_cases.db` | Temporary SQLite path for Render Free demonstration sessions |
+| `VPHISHING_LOG_PATH` | `/tmp/vphishing/vphishing.log` | Temporary rotating log path on Render Free |
 | `VT_API_KEY` | *(Optional secret)* | VirusTotal API v3 key |
 | `URLSCAN_API_KEY` | *(Optional secret)* | URLScan.io API key |
 
@@ -108,6 +111,6 @@ When `RENDER=true` or `VPHISHING_ENV=production`, VPhishing **fails closed** and
 - `.streamlit/config.toml` explicitly enables `enableXsrfProtection = true`, `enableCORS = true`, `maxUploadSize = 10`, and disables `browser.gatherUsageStats`.
 
 ### Deployment Limitations
-- **Free Tier Ephemeral Disk:** Render's free Web Service tier does **not** support persistent disks; deploying without a mounted disk at `/var/data` will lose SQLite case history on restarts/redeploys.
-- **SQLite Concurrency:** SQLite with WAL mode works well for single-instance small SOC teams on a single Render instance, but scaling horizontally (`> 1` web instance) requires migrating `src/case_store.py` to a shared PostgreSQL instance.
+- **Render Free Ephemeral Storage & Sleep:** Render Free has no persistent disk and sleeps after periods of inactivity, causing cold-start delays and complete loss of temporary SQLite case files and logs on restart/sleep/redeploy.
+- **SQLite Concurrency:** SQLite works for single-instance demonstrations, but durable multi-session persistence or horizontal scaling requires migrating `src/case_store.py` to an external managed database (such as PostgreSQL).
 - **External API Privacy:** Enabling Threat Intel lookups on a hosted instance still transmits extracted URLs, domains, and SHA-256 hashes from the Render service to VirusTotal / URLScan.io.
