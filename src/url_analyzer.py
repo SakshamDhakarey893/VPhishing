@@ -68,7 +68,7 @@ def _normalize_vt_stats(raw_stats):
     }
 
 
-def _safe_get_json(url, headers, params=None, timeout=20):
+def _safe_get_json(url, headers, params=None, timeout=8):
     """Execute a GET request with timeout, rate-limit, auth, and JSON error handling."""
     try:
         response = requests.get(url, headers=headers, params=params, timeout=timeout)
@@ -318,7 +318,7 @@ def submit_urlscan(url, confirm_submit=False, allow_external_intel=True):
             URLSCAN_SCAN_URL,
             headers=headers,
             json={"url": url.strip(), "visibility": "private"},
-            timeout=20,
+            timeout=8,
         )
     except requests.Timeout:
         return {"status": "timeout", "message": "URLScan submission timed out."}

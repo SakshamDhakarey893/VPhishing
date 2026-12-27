@@ -17,6 +17,7 @@ from src.case_store import (
     VALID_VERDICTS,
     assign_membership,
     build_structured_report,
+    clear_postgres_pool,
     correlate_iocs,
     create_organization,
     get_case,
@@ -566,6 +567,91 @@ class TestVPhishingCaseStore(unittest.TestCase):
             self.assertIn("%s", last_sql)
             self.assertNotIn("?", last_sql)
         finally:
+            clear_postgres_pool()
+            if prev_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_url
+
+    def test_postgres_connection_pool_reuse_and_single_query_rbac(self):
+        """Verify PG pool reuses healthy connections, drops errored ones, and RBAC uses 1 query."""
+        import src.case_store as cs
+        from src.auth import AuthContext
+
+        # 1. Single-query RBAC verification via _authorize_backend_operation
+        org = create_organization("Pool Org", "pool-org", db_path=self.db_path)
+        user = upsert_user("auth0|pool", "pool@example.com", "Pool User", db_path=self.db_path)
+        assign_membership(org["id"], user["id"], "analyst", db_path=self.db_path)
+        ctx = AuthContext(
+            authenticated=True,
+            auth_mode="oidc",
+            user_id=user["id"],
+            auth0_sub=user["auth0_sub"],
+            email=user["email"],
+            display_name=user["display_name"],
+            is_platform_admin=False,
+            organization_id=org["id"],
+            organization_name=org["name"],
+            organization_slug=org["slug"],
+            allow_external_intel=False,
+            role="analyst",
+            memberships=({"organization_id": org["id"], "role": "analyst"},),
+        )
+        session_calls = 0
+        orig_db_session = cs._db_session
+
+        def counting_session(*args, **kwargs):
+            nonlocal session_calls
+            session_calls += 1
+            return orig_db_session(*args, **kwargs)
+
+        with patch("src.case_store._db_session", side_effect=counting_session):
+            resolved_org = cs._authorize_backend_operation(
+                ctx,
+                "view_cases",
+                target_organization_id=org["id"],
+                db_path=self.db_path,
+            )
+        self.assertEqual(resolved_org, org["id"])
+        self.assertEqual(session_calls, 1)
+
+        # 2. PostgreSQL connection pooling lifecycle (healthy reuse + drop on error)
+        prev_url = os.environ.get("DATABASE_URL")
+        test_dsn = "postgresql://user:pass@localhost:5432/vphishing_pool_test"
+        os.environ["DATABASE_URL"] = test_dsn
+        try:
+            clear_postgres_pool(test_dsn)
+            conn1 = MagicMock(closed=False, broken=False)
+            conn2 = MagicMock(closed=False, broken=False)
+
+            with (
+                patch("src.case_store._connect_postgres", side_effect=[conn1, conn2]) as mock_connect,
+                patch(
+                    "src.case_store._is_poolable_postgres_conn",
+                    side_effect=lambda c: not getattr(c, "closed", False) and not getattr(c, "broken", False),
+                ),
+            ):
+                with cs._db_session() as db:
+                    db.execute("SELECT 1")
+                # Healthy connection reused without opening a second connection
+                with cs._db_session() as db:
+                    db.execute("SELECT 2")
+                self.assertEqual(mock_connect.call_count, 1)
+                self.assertEqual(conn1.close.call_count, 0)
+
+                # Errored session must close conn1 and not return it to the pool
+                with self.assertRaises(RuntimeError):
+                    with cs._db_session():
+                        raise RuntimeError("boom")
+                self.assertEqual(conn1.rollback.call_count, 1)
+                self.assertEqual(conn1.close.call_count, 1)
+
+                # Next session opens conn2 instead of reusing the failed connection
+                with cs._db_session() as db:
+                    db.execute("SELECT 3")
+                self.assertEqual(mock_connect.call_count, 2)
+        finally:
+            clear_postgres_pool(test_dsn)
             if prev_url is None:
                 os.environ.pop("DATABASE_URL", None)
             else:

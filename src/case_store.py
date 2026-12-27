@@ -7,9 +7,12 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email import policy
@@ -294,6 +297,76 @@ def _connect_sqlite(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+_PG_POOL_LOCK = threading.Lock()
+_PG_POOLS: dict[str, queue.LifoQueue[tuple[Any, float]]] = {}
+_PG_POOL_MAXSIZE = 4
+_PG_POOL_IDLE_TTL_SECONDS = 45.0
+
+
+def _is_poolable_postgres_conn(conn: Any) -> bool:
+    """Only pool healthy live psycopg connections (never mocks or broken sockets)."""
+    if conn is None or not type(conn).__module__.startswith("psycopg"):
+        return False
+    return not bool(getattr(conn, "closed", False)) and not bool(getattr(conn, "broken", False))
+
+
+def _acquire_postgres_connection(dsn: str) -> Any:
+    """Reuse a healthy warm PostgreSQL connection for dsn, or open a new one."""
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.get(dsn)
+    now = time.monotonic()
+    while pool is not None:
+        try:
+            conn, returned_at = pool.get_nowait()
+        except queue.Empty:
+            break
+        if (now - returned_at) <= _PG_POOL_IDLE_TTL_SECONDS and _is_poolable_postgres_conn(conn):
+            return conn
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return _connect_postgres(dsn)
+
+
+def _release_postgres_connection(dsn: str, conn: Any) -> None:
+    """Return a healthy psycopg connection to the pool, or close it if unusable/full."""
+    if not _is_poolable_postgres_conn(conn):
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    with _PG_POOL_LOCK:
+        pool = _PG_POOLS.setdefault(dsn, queue.LifoQueue(maxsize=_PG_POOL_MAXSIZE))
+    try:
+        pool.put_nowait((conn, time.monotonic()))
+    except queue.Full:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def clear_postgres_pool(dsn: str | None = None) -> None:
+    """Close and clear cached PostgreSQL connections (all pools or one DSN)."""
+    with _PG_POOL_LOCK:
+        keys = [dsn] if dsn is not None else list(_PG_POOLS.keys())
+        pools = [_PG_POOLS.pop(k, None) for k in keys]
+    for pool in pools:
+        if pool is None:
+            continue
+        while True:
+            try:
+                conn, _ = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _connect_postgres(dsn: str) -> Any:
     try:
         import psycopg
@@ -315,21 +388,32 @@ def _db_session(db_path: Path | None = None):
     """Context manager yielding a dialect-aware _DbAdapter with safe commit/rollback."""
     dsn = resolve_database_url(db_path)
     if dsn:
-        conn = _connect_postgres(dsn)
+        conn = _acquire_postgres_connection(dsn)
         dialect = "postgresql"
     else:
         conn = _connect_sqlite(db_path)
         dialect = "sqlite"
 
     adapter = _DbAdapter(conn, dialect)
+    errored = False
     try:
         yield adapter
         conn.commit()
     except Exception:
-        conn.rollback()
+        errored = True
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
-        conn.close()
+        if dsn and not errored:
+            _release_postgres_connection(dsn, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _resolve_effective_org_id(
@@ -743,17 +827,31 @@ def _authorize_backend_operation(
             target_organization_id=target_organization_id,
         )
 
-        # Re-verify live DB user/membership state when backed by an authenticated DB user
+        # Re-verify live DB user/membership state in a single query when backed by an authenticated DB user
         if actor_user_id and action not in PLATFORM_ONLY_ACTIONS:
             with _db_session(db_path) as db:
-                user_row = db.fetchone(
-                    "SELECT is_active, is_platform_admin FROM users WHERE id = ?",
-                    (actor_user_id,),
+                auth_row = db.fetchone(
+                    """
+                    SELECT u.is_active AS user_active,
+                           m.role AS org_role,
+                           o.is_active AS org_active
+                    FROM users u
+                    LEFT JOIN memberships m
+                      ON m.user_id = u.id AND m.organization_id = ?
+                    LEFT JOIN organizations o
+                      ON o.id = m.organization_id
+                    WHERE u.id = ?
+                    """,
+                    (active_org_id, actor_user_id),
                 )
-            if not user_row or not bool(user_row.get("is_active", 0)):
+            if not auth_row or not bool(auth_row.get("user_active", 0)):
                 raise AuthorizationError("User account is inactive or no longer exists.")
 
-            live_role = get_user_org_role(actor_user_id, active_org_id, db_path=db_path)
+            live_role = (
+                str(auth_row["org_role"])
+                if auth_row.get("org_role") and bool(auth_row.get("org_active", 0))
+                else None
+            )
             if not live_role:
                 raise AuthorizationError(
                     "Organization membership is missing or the organization is inactive."

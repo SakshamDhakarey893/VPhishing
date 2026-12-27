@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -144,6 +145,26 @@ def _audit_export(
         logger.exception("Failed recording export audit event action=%s", action)
 
 
+def _verify_postgres_ready_cached(db_url: str, ttl_seconds: float = 120.0) -> tuple[bool, str]:
+    """Verify PostgreSQL connectivity/schema, caching positive checks per session."""
+    cached = st.session_state.get("_pg_schema_verified")
+    now = time.monotonic()
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 2
+        and cached[0] == db_url
+        and (now - float(cached[1])) < ttl_seconds
+    ):
+        return True, "ok"
+
+    pg_ok, pg_msg = verify_postgres_connection_and_schema(db_url)
+    if pg_ok:
+        st.session_state["_pg_schema_verified"] = (db_url, now)
+    else:
+        st.session_state.pop("_pg_schema_verified", None)
+    return pg_ok, pg_msg
+
+
 def _enforce_access_control() -> AuthContext:
     """Enforce mandatory Auth0/OIDC, PostgreSQL readiness, and server-derived tenancy."""
     production = is_production_environment()
@@ -174,14 +195,14 @@ def _enforce_access_control() -> AuthContext:
             )
             st.stop()
 
-        pg_ok, pg_msg = verify_postgres_connection_and_schema(db_url)
+        pg_ok, pg_msg = _verify_postgres_ready_cached(db_url)
         if not pg_ok:
             logger.error("Production startup blocked: %s", pg_msg)
             st.title("VPhishing — Database Not Ready", anchor=False)
             st.error(pg_msg, title="Database readiness check failed")
             st.stop()
     elif db_url:
-        pg_ok, pg_msg = verify_postgres_connection_and_schema(db_url)
+        pg_ok, pg_msg = _verify_postgres_ready_cached(db_url)
         if not pg_ok:
             logger.error("PostgreSQL readiness check failed: %s", pg_msg)
             st.error(pg_msg, title="Database readiness check failed")
@@ -310,7 +331,7 @@ def _enforce_access_control() -> AuthContext:
     return local_ctx
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_list_cases(
     storage_key: str,
     organization_id: str,
@@ -326,7 +347,7 @@ def cached_list_cases(
     )
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_get_case(
     case_id: str,
     storage_key: str,
@@ -343,7 +364,7 @@ def cached_get_case(
     )
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_list_iocs(
     storage_key: str,
     organization_id: str,
@@ -366,7 +387,7 @@ def cached_list_iocs(
     )
 
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=60, show_spinner=False)
 def cached_correlate_iocs(
     storage_key: str,
     organization_id: str,
@@ -446,12 +467,6 @@ with st.sidebar:
 
 active_db_key = _active_storage_key()
 active_db_path = _db_path_arg(active_db_key)
-all_cases = cached_list_cases(active_db_key, active_org_id, active_role_key, auth_ctx)
-if all_cases and (
-    not st.session_state.get("selected_case_id")
-    or not any(c["case_id"] == st.session_state.get("selected_case_id") for c in all_cases)
-):
-    st.session_state["selected_case_id"] = all_cases[0]["case_id"]
 
 
 # -----------------------------
@@ -459,6 +474,12 @@ if all_cases and (
 # -----------------------------
 if page == "Dashboard":
     st.header("SOC investigation dashboard", anchor=False)
+    all_cases = cached_list_cases(active_db_key, active_org_id, active_role_key, auth_ctx)
+    if all_cases and (
+        not st.session_state.get("selected_case_id")
+        or not any(c["case_id"] == st.session_state.get("selected_case_id") for c in all_cases)
+    ):
+        st.session_state["selected_case_id"] = all_cases[0]["case_id"]
 
     if not all_cases:
         st.info(
@@ -984,6 +1005,7 @@ elif page == "Email Investigation":
 # -----------------------------
 elif page == "IOC Tracker":
     st.header("IOC tracker & correlation", anchor=False)
+    all_cases = cached_list_cases(active_db_key, active_org_id, active_role_key, auth_ctx)
 
     if not all_cases:
         st.info("Run an email investigation first to populate persisted IOCs.")
@@ -1094,6 +1116,7 @@ elif page == "IOC Tracker":
 # -----------------------------
 elif page == "Reports":
     st.header("Investigation reports", anchor=False)
+    all_cases = cached_list_cases(active_db_key, active_org_id, active_role_key, auth_ctx)
 
     if not all_cases:
         st.info("No investigation reports saved yet.")

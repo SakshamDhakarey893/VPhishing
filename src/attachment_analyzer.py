@@ -87,7 +87,7 @@ def check_virustotal(file_hash, allow_external_intel=True):
     headers = {"x-apikey": str(VT_API_KEY).strip(), "accept": "application/json"}
 
     try:
-        response = requests.get(f"{VT_FILE_URL}/{clean_hash}", headers=headers, timeout=20)
+        response = requests.get(f"{VT_FILE_URL}/{clean_hash}", headers=headers, timeout=8)
     except requests.Timeout:
         return {"status": "timeout", "message": "VirusTotal request timed out."}
     except requests.RequestException as exc:
