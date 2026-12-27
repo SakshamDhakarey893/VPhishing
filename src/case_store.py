@@ -1565,7 +1565,7 @@ def list_all_iocs(
             ci.reputation,
             ci.provider,
             ci.detection_info,
-            COALESCE(NULLIF(ci.investigated_at, ''), c.created_at) AS investigated_at,
+            ci.investigated_at AS investigated_at,
             (
                 SELECT COUNT(DISTINCT ci2.case_id)
                 FROM case_iocs ci2
@@ -1596,7 +1596,12 @@ def list_all_iocs(
     query += " ORDER BY ci.id DESC"
 
     with _db_session(db_path) as db:
-        return db.fetchall(query, params)
+        rows = db.fetchall(query, params)
+
+    for row in rows:
+        if not str(row.get("investigated_at") or "").strip():
+            row["investigated_at"] = row.get("case_created_at") or ""
+    return rows
 
 
 def correlate_iocs(
