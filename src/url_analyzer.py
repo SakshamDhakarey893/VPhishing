@@ -177,8 +177,14 @@ def inspect_url(url):
     }
 
 
-def check_virustotal(url):
+def check_virustotal(url, allow_external_intel=True):
     """Retrieve an existing VirusTotal URL report without submitting private URLs."""
+    if not allow_external_intel:
+        return {
+            "status": "blocked_by_policy",
+            "reason": "External intelligence lookups are disabled by organization policy.",
+        }
+
     if not _is_configured_key(VT_API_KEY):
         return {"status": "skipped", "reason": "VirusTotal API key not configured"}
 
@@ -202,8 +208,14 @@ def check_virustotal(url):
     }
 
 
-def check_virustotal_domain(domain):
+def check_virustotal_domain(domain, allow_external_intel=True):
     """Retrieve VirusTotal domain reputation and detection statistics."""
+    if not allow_external_intel:
+        return {
+            "status": "blocked_by_policy",
+            "reason": "External intelligence lookups are disabled by organization policy.",
+        }
+
     if not _is_configured_key(VT_API_KEY):
         return {"status": "skipped", "reason": "VirusTotal API key not configured"}
 
@@ -227,8 +239,14 @@ def check_virustotal_domain(domain):
     }
 
 
-def check_urlscan(domain):
+def check_urlscan(domain, allow_external_intel=True):
     """Search historical URLScan.io records for a domain."""
+    if not allow_external_intel:
+        return {
+            "status": "blocked_by_policy",
+            "reason": "External intelligence lookups are disabled by organization policy.",
+        }
+
     if not _is_configured_key(URLSCAN_API_KEY):
         return {"status": "skipped", "reason": "URLScan API key not configured"}
 
@@ -271,8 +289,14 @@ def check_urlscan(domain):
     }
 
 
-def submit_urlscan(url, confirm_submit=False):
+def submit_urlscan(url, confirm_submit=False, allow_external_intel=True):
     """Submit a single URL to URLScan.io (private visibility) ONLY when explicitly confirmed."""
+    if not allow_external_intel:
+        return {
+            "status": "blocked_by_policy",
+            "message": "URLScan submission blocked: external intelligence is disabled for this organization.",
+        }
+
     if not confirm_submit:
         return {
             "status": "blocked_requires_confirmation",
@@ -348,7 +372,7 @@ def get_urlscan_result(scan_uuid):
     }
 
 
-def analyze_url(url, use_apis=False):
+def analyze_url(url, use_apis=False, allow_external_intel=True):
     """Combine static analysis and optional passive threat intelligence."""
     static_result = inspect_url(url)
 
@@ -359,8 +383,18 @@ def analyze_url(url, use_apis=False):
     }
 
     if use_apis:
-        result["virustotal"] = check_virustotal(url)
-        result["urlscan"] = check_urlscan(static_result["registered_domain"])
+        if not allow_external_intel:
+            blocked = {
+                "status": "blocked_by_policy",
+                "reason": "External intelligence lookups are disabled by organization policy.",
+            }
+            result["virustotal"] = dict(blocked)
+            result["urlscan"] = dict(blocked)
+        else:
+            result["virustotal"] = check_virustotal(url, allow_external_intel=True)
+            result["urlscan"] = check_urlscan(
+                static_result["registered_domain"], allow_external_intel=True
+            )
 
     return result
 

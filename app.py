@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
-import json
 import sys
 import tempfile
 from pathlib import Path
@@ -12,34 +10,57 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-# Allow app.py to import modules from src/
+# Allow app.py to import consistently via src.* packages
 PROJECT_ROOT = Path(__file__).resolve().parent
-SRC_PATH = PROJECT_ROOT / "src"
-if str(SRC_PATH) not in sys.path:
-    sys.path.insert(0, str(SRC_PATH))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from case_store import (  # noqa: E402
+from src.auth import (  # noqa: E402
+    AuthContext,
+    AuthorizationError,
+    build_local_dev_context,
+    detect_oidc_provider,
+    has_permission,
+    resolve_oidc_auth_context,
+)
+from src.case_store import (  # noqa: E402
     MAX_EML_SIZE_BYTES,
+    VALID_ORG_ROLES,
     VALID_VERDICTS,
+    add_organization_member,
     build_structured_report,
     correlate_iocs,
+    create_organization_as_platform_admin,
     get_case,
     get_logger,
+    get_organization,
     init_case_db,
+    is_postgres_required,
     is_production_environment,
     list_all_iocs,
+    list_audit_logs_authorized,
     list_cases,
+    list_organization_members,
+    list_organizations_as_platform_admin,
+    record_audit_event,
+    remove_organization_member,
+    resolve_database_url,
     resolve_db_path,
     sanitize_csv_cell,
     save_case,
     update_case_verdict,
+    update_organization_member_role,
+    update_organization_settings,
     validate_uploaded_eml,
 )
-from email_triage import run_triage  # noqa: E402
-from url_analyzer import submit_urlscan  # noqa: E402
+from src.email_triage import run_triage_authorized, submit_urlscan_authorized  # noqa: E402
+from src.migrations import verify_postgres_connection_and_schema  # noqa: E402
 
 logger = get_logger()
-init_case_db()
+# Only initialize local SQLite schema automatically in local development mode;
+# production PostgreSQL requires explicit 'python -m src.migrations migrate'.
+if not is_production_environment() and not resolve_database_url():
+    init_case_db()
 
 st.set_page_config(
     page_title="VPhishing | Email Security",
@@ -48,96 +69,215 @@ st.set_page_config(
 )
 
 
-_OIDC_PLACEHOLDERS = frozenset(
-    {
-        "",
-        "your-oidc-client-id",
-        "your-oidc-client-secret",
-        "replace-with-a-long-random-secret",
-        "xxx",
-    }
-)
+import json  # noqa: E402
 
 
-def _has_real_oidc_value(value: Any) -> bool:
-    """Return True if an OIDC configuration field is non-empty and not a placeholder."""
-    return bool(value and str(value).strip().lower() not in _OIDC_PLACEHOLDERS)
+def _active_storage_key() -> str:
+    """Return cache-partition key for the active PostgreSQL or SQLite backend."""
+    if resolve_database_url():
+        return "postgresql"
+    return str(resolve_db_path())
+
+
+def _db_path_arg(storage_key: str) -> Path | None:
+    return None if storage_key == "postgresql" else Path(storage_key)
+
+
+def _get_auth_secrets() -> dict[str, Any]:
+    try:
+        cfg = st.secrets.get("auth", {})
+        return dict(cfg) if cfg else {}
+    except Exception:
+        return {}
 
 
 def _is_oidc_configured() -> bool:
-    """Return True when Authlib and non-placeholder Streamlit OIDC [auth] secrets are present."""
-    if importlib.util.find_spec("authlib") is None:
-        return False
+    """Return True when Authlib and valid Streamlit OIDC/Auth0 [auth] secrets exist."""
+    ready, _ = detect_oidc_provider(_get_auth_secrets())
+    return ready
 
-    try:
-        auth_cfg = st.secrets.get("auth", {})
-    except Exception:
-        return False
 
-    if not auth_cfg:
-        return False
-
-    required_fields = (
-        "client_id",
-        "client_secret",
-        "cookie_secret",
-        "redirect_uri",
-        "server_metadata_url",
+def _clear_tenant_session_state(clear_auth_tracking: bool = False) -> None:
+    """Clear case, report, filter, and form UI state on org switch or logout."""
+    tenant_keys = (
+        "selected_case_id",
+        "last_investigation_report",
+        "urlscan_submit_target",
+        "confirm_single_urlscan_submit",
+        "verdict_select",
+        "verdict_notes_input",
+        "flt_case_id",
+        "flt_sender",
+        "ioc_case_filter",
+        "report_case_select",
+        "confirm_remove_member",
+        "member_to_remove_select",
     )
-    return all(_has_real_oidc_value(auth_cfg.get(field)) for field in required_fields)
+    for key in tenant_keys:
+        st.session_state.pop(key, None)
+    if clear_auth_tracking:
+        for key in ("active_organization_id", "org_switcher_choice", "_audit_login_key"):
+            st.session_state.pop(key, None)
 
 
-def _enforce_access_control() -> str:
-    """Enforce mandatory OIDC in production, or optional OIDC / local handle in dev."""
+def _audit_export(
+    auth_ctx: AuthContext,
+    storage_key: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+) -> None:
+    """Callback that logs user-triggered report or CSV downloads without storing payload data."""
+    try:
+        record_audit_event(
+            action=action,
+            actor_email=auth_ctx.email,
+            organization_id=auth_ctx.organization_id,
+            actor_user_id=auth_ctx.user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            outcome="success",
+            details={"role": auth_ctx.role},
+            db_path=_db_path_arg(storage_key),
+        )
+    except Exception:
+        logger.exception("Failed recording export audit event action=%s", action)
+
+
+def _enforce_access_control() -> AuthContext:
+    """Enforce mandatory Auth0/OIDC, PostgreSQL readiness, and server-derived tenancy."""
     production = is_production_environment()
-    oidc_ready = _is_oidc_configured()
+    auth_cfg = _get_auth_secrets()
+    oidc_ready, provider_name = detect_oidc_provider(auth_cfg)
 
     if production and not oidc_ready:
         logger.error("Production startup blocked: OIDC authentication is not configured.")
         st.title("VPhishing — Configuration Required", anchor=False)
         st.error(
-            "Authentication is mandatory in production. Configure OIDC [auth] settings "
+            "Authentication is mandatory in production. Configure Auth0 OIDC [auth] settings "
             "in .streamlit/secrets.toml and ensure streamlit[auth] (Authlib) is installed "
             "before exposing this service.",
             title="Authentication configuration required",
         )
         st.stop()
 
+    db_url = resolve_database_url()
+    if production and is_postgres_required():
+        if not db_url:
+            logger.error("Production startup blocked: DATABASE_URL is not configured.")
+            st.title("VPhishing — Database Configuration Required", anchor=False)
+            st.error(
+                "PostgreSQL DATABASE_URL is required in production. Temporary SQLite is "
+                "supported only for local workstation development. Configure DATABASE_URL and "
+                "run 'python -m src.migrations migrate' before starting the application.",
+                title="PostgreSQL configuration required",
+            )
+            st.stop()
+
+        pg_ok, pg_msg = verify_postgres_connection_and_schema(db_url)
+        if not pg_ok:
+            logger.error("Production startup blocked: %s", pg_msg)
+            st.title("VPhishing — Database Not Ready", anchor=False)
+            st.error(pg_msg, title="Database readiness check failed")
+            st.stop()
+    elif db_url:
+        pg_ok, pg_msg = verify_postgres_connection_and_schema(db_url)
+        if not pg_ok:
+            logger.error("PostgreSQL readiness check failed: %s", pg_msg)
+            st.error(pg_msg, title="Database readiness check failed")
+            st.stop()
+
     if oidc_ready:
         if not getattr(st.user, "is_logged_in", False):
+            _clear_tenant_session_state(clear_auth_tracking=True)
             st.title("VPhishing sign-in", anchor=False)
             st.info(
                 "Authentication is required to access SOC investigation history and IOC records.",
                 title="Sign in required",
             )
             if st.button("Sign in with OIDC", type="primary", icon=":material/login:"):
-                st.login()
+                if provider_name:
+                    st.login(provider_name)
+                else:
+                    st.login()
             st.stop()
 
-        user_email = str(getattr(st.user, "email", "") or "").strip().lower()
-        user_name = str(getattr(st.user, "name", "") or user_email or "authenticated-analyst").strip()
-        try:
-            allowed = [
-                str(a).strip().lower() for a in st.secrets.get("auth", {}).get("allowed_analysts", [])
-            ]
-        except Exception:
-            allowed = []
-
-        if allowed and user_email not in allowed:
-            logger.warning("Unauthorized access attempt denied for user=%s", user_email or "unknown")
-            st.error(
-                "Your account is not listed in the authorized SOC analysts allowlist.",
-                title="Access denied",
+        requested_org = st.session_state.get("org_switcher_choice")
+        auth_ctx, auth_error = resolve_oidc_auth_context(
+            user_info=st.user,
+            auth_secrets=auth_cfg,
+            requested_organization_id=requested_org,
+        )
+        if auth_ctx is None:
+            logger.warning(
+                "Access denied for authenticated principal user=%s reason=%s",
+                str(getattr(st.user, "email", "") or "unknown"),
+                auth_error,
             )
+            st.error(auth_error, title="Access denied")
             if st.button("Sign out", icon=":material/logout:"):
+                _clear_tenant_session_state(clear_auth_tracking=True)
                 st.logout()
             st.stop()
+
+        assert auth_ctx is not None
+        login_key = f"{auth_ctx.user_id}:{auth_ctx.auth0_sub}"
+        if st.session_state.get("_audit_login_key") != login_key:
+            record_audit_event(
+                action="login_success",
+                actor_email=auth_ctx.email,
+                organization_id=auth_ctx.organization_id,
+                actor_user_id=auth_ctx.user_id,
+                resource_type="session",
+                resource_id=auth_ctx.organization_id,
+                outcome="success",
+                details={"role": auth_ctx.role},
+            )
+            st.session_state["_audit_login_key"] = login_key
+
+        prev_org = st.session_state.get("active_organization_id")
+        if prev_org and prev_org != auth_ctx.organization_id:
+            _clear_tenant_session_state(clear_auth_tracking=False)
+            record_audit_event(
+                action="organization_switched",
+                actor_email=auth_ctx.email,
+                organization_id=auth_ctx.organization_id,
+                actor_user_id=auth_ctx.user_id,
+                resource_type="organization",
+                resource_id=auth_ctx.organization_id,
+                outcome="success",
+                details={
+                    "from_organization_id": prev_org,
+                    "to_organization_id": auth_ctx.organization_id,
+                },
+            )
+        st.session_state["active_organization_id"] = auth_ctx.organization_id
 
         with st.sidebar:
-            st.caption(f"Signed in: {user_name}")
+            st.caption(f"Signed in: {auth_ctx.display_name}")
+            st.caption(f"Organization: {auth_ctx.organization_name} ({auth_ctx.role})")
+            if len(auth_ctx.memberships) > 1 and not getattr(st.user, "org_id", None):
+                org_labels = {
+                    m["organization_id"]: f"{m['organization_name']} ({m['role']})"
+                    for m in auth_ctx.memberships
+                }
+                org_ids = list(org_labels.keys())
+                cur_idx = (
+                    org_ids.index(auth_ctx.organization_id)
+                    if auth_ctx.organization_id in org_ids
+                    else 0
+                )
+                st.selectbox(
+                    "Switch organization",
+                    options=org_ids,
+                    index=cur_idx,
+                    format_func=lambda oid: org_labels.get(oid, oid),
+                    key="org_switcher_choice",
+                )
             if st.button("Sign out", icon=":material/logout:", width="stretch"):
+                _clear_tenant_session_state(clear_auth_tracking=True)
                 st.logout()
-        return user_email or user_name
+        return auth_ctx
 
     # Local workstation development mode only (unreachable in production)
     st.session_state.setdefault("analyst_handle", "local-analyst")
@@ -147,41 +287,100 @@ def _enforce_access_control() -> str:
             "Analyst handle",
             key="analyst_handle",
             max_chars=64,
-            help="Recorded on case history and verdict updates. Configure .streamlit/secrets.toml for OIDC login.",
+            help="Recorded on case history and verdict updates. Configure .streamlit/secrets.toml for Auth0 OIDC login.",
         )
-    return handle.strip() or "local-analyst"
+    local_ctx = build_local_dev_context(handle)
+    local_org = get_organization(local_ctx.organization_id)
+    if local_org is not None:
+        return AuthContext(
+            authenticated=local_ctx.authenticated,
+            auth_mode=local_ctx.auth_mode,
+            user_id=local_ctx.user_id,
+            auth0_sub=local_ctx.auth0_sub,
+            email=local_ctx.email,
+            display_name=local_ctx.display_name,
+            is_platform_admin=local_ctx.is_platform_admin,
+            organization_id=local_ctx.organization_id,
+            organization_name=str(local_org.get("name", local_ctx.organization_name)),
+            organization_slug=str(local_org.get("slug", local_ctx.organization_slug)),
+            allow_external_intel=bool(local_org.get("allow_external_intel", 1)),
+            role=local_ctx.role,
+            memberships=local_ctx.memberships,
+        )
+    return local_ctx
 
 
 @st.cache_data(ttl=10)
-def cached_list_cases(db_path_key: str) -> list[dict[str, Any]]:
-    return list_cases(limit=500, db_path=Path(db_path_key))
+def cached_list_cases(
+    storage_key: str,
+    organization_id: str,
+    role_key: str,
+    _auth_ctx: AuthContext,
+) -> list[dict[str, Any]]:
+    del role_key
+    return list_cases(
+        limit=500,
+        organization_id=organization_id,
+        db_path=_db_path_arg(storage_key),
+        auth_context=_auth_ctx,
+    )
 
 
 @st.cache_data(ttl=10)
-def cached_get_case(case_id: str, db_path_key: str) -> dict[str, Any] | None:
-    return get_case(case_id, db_path=Path(db_path_key))
+def cached_get_case(
+    case_id: str,
+    storage_key: str,
+    organization_id: str,
+    role_key: str,
+    _auth_ctx: AuthContext,
+) -> dict[str, Any] | None:
+    del role_key
+    return get_case(
+        case_id,
+        organization_id=organization_id,
+        db_path=_db_path_arg(storage_key),
+        auth_context=_auth_ctx,
+    )
 
 
 @st.cache_data(ttl=10)
 def cached_list_iocs(
-    db_path_key: str,
+    storage_key: str,
+    organization_id: str,
+    role_key: str,
+    _auth_ctx: AuthContext,
     case_id: str = "All cases",
     ioc_type: str = "All types",
     reputation: str = "All reputations",
     search: str = "",
 ) -> list[dict[str, Any]]:
+    del role_key
     return list_all_iocs(
         case_id=case_id,
         ioc_type=ioc_type,
         reputation=reputation,
         search=search,
-        db_path=Path(db_path_key),
+        organization_id=organization_id,
+        db_path=_db_path_arg(storage_key),
+        auth_context=_auth_ctx,
     )
 
 
 @st.cache_data(ttl=10)
-def cached_correlate_iocs(db_path_key: str, case_id: str | None = None) -> list[dict[str, Any]]:
-    return correlate_iocs(case_id=case_id, db_path=Path(db_path_key))
+def cached_correlate_iocs(
+    storage_key: str,
+    organization_id: str,
+    role_key: str,
+    _auth_ctx: AuthContext,
+    case_id: str | None = None,
+) -> list[dict[str, Any]]:
+    del role_key
+    return correlate_iocs(
+        case_id=case_id,
+        organization_id=organization_id,
+        db_path=_db_path_arg(storage_key),
+        auth_context=_auth_ctx,
+    )
 
 
 def _render_bar_chart(df: pd.DataFrame, title: str, icon: str, alt: str) -> None:
@@ -206,8 +405,11 @@ def _render_bar_chart(df: pd.DataFrame, title: str, icon: str, alt: str) -> None
 # -----------------------------
 # SESSION STATE & AUTH
 # -----------------------------
+auth_ctx = _enforce_access_control()
 st.session_state.setdefault("selected_case_id", None)
-current_analyst = _enforce_access_control()
+current_analyst = auth_ctx.email
+active_org_id = auth_ctx.organization_id
+active_role_key = f"{auth_ctx.role}:{int(auth_ctx.is_platform_admin)}"
 
 # -----------------------------
 # HEADER & SIDEBAR
@@ -216,29 +418,40 @@ st.title("VPhishing SOC Platform", anchor=False)
 st.caption("Phishing email triage, IOC enrichment, cross-case correlation, and threat intelligence.")
 st.divider()
 
+nav_options: list[str] = ["Dashboard"]
+if has_permission(auth_ctx.role, "investigate_email"):
+    nav_options.append("Email Investigation")
+nav_options.append("IOC Tracker")
+if has_permission(auth_ctx.role, "export_reports"):
+    nav_options.append("Reports")
+if (
+    has_permission(auth_ctx.role, "manage_members")
+    or has_permission(auth_ctx.role, "manage_org_settings")
+    or auth_ctx.is_platform_admin
+):
+    nav_options.append("Organization Admin")
+if has_permission(auth_ctx.role, "view_audit_logs"):
+    nav_options.append("Audit Logs")
+
 with st.sidebar:
     st.subheader("VPhishing SOC", anchor=False)
     page = st.radio(
         "Navigation",
-        [
-            "Dashboard",
-            "Email Investigation",
-            "IOC Tracker",
-            "Reports",
-        ],
+        nav_options,
         key="nav_page",
     )
     st.divider()
     st.caption(f"Max upload: {MAX_EML_SIZE_BYTES // (1024 * 1024)} MB (.eml only)")
     st.caption("Static inspection only; raw uploads are never retained.")
 
-active_db_key = str(resolve_db_path())
-all_cases = cached_list_cases(active_db_key)
+active_db_key = _active_storage_key()
+active_db_path = _db_path_arg(active_db_key)
+all_cases = cached_list_cases(active_db_key, active_org_id, active_role_key, auth_ctx)
 if all_cases and (
-    not st.session_state.selected_case_id
-    or not any(c["case_id"] == st.session_state.selected_case_id for c in all_cases)
+    not st.session_state.get("selected_case_id")
+    or not any(c["case_id"] == st.session_state.get("selected_case_id") for c in all_cases)
 ):
-    st.session_state.selected_case_id = all_cases[0]["case_id"]
+    st.session_state["selected_case_id"] = all_cases[0]["case_id"]
 
 
 # -----------------------------
@@ -253,7 +466,7 @@ if page == "Dashboard":
             title="No cases recorded",
         )
     else:
-        all_iocs = cached_list_iocs(active_db_key)
+        all_iocs = cached_list_iocs(active_db_key, active_org_id, active_role_key, auth_ctx)
         unique_ioc_count = len({(r["ioc_type"], r["ioc_value"]) for r in all_iocs})
         total_cases = len(all_cases)
         pending_cnt = sum(1 for c in all_cases if c["verdict"] == "Pending analyst review")
@@ -427,7 +640,9 @@ if page == "Dashboard":
             format_func=lambda cid: case_labels.get(cid, cid),
             key="selected_case_id",
         )
-        case_record = cached_get_case(selected_id, active_db_key)
+        case_record = cached_get_case(
+            selected_id, active_db_key, active_org_id, active_role_key, auth_ctx
+        )
 
         if case_record:
             report = case_record["report"]
@@ -467,56 +682,73 @@ if page == "Dashboard":
                     st.success("No configured risk indicators detected.")
 
             with right_col.card("Analyst verdict review", icon=":material/gavel:"):
-                with st.form("analyst_verdict_form", border=False):
-                    current_verdict = case_record["verdict"]
-                    verdict_idx = (
-                        VALID_VERDICTS.index(current_verdict)
-                        if current_verdict in VALID_VERDICTS
-                        else 0
+                if not has_permission(auth_ctx.role, "update_verdict"):
+                    st.metric("Current verdict", case_record["verdict"], border=True)
+                    st.info(
+                        "Read-only access (viewer): analyst verdict updates are not permitted.",
+                        title="View-only role",
                     )
-                    new_verdict = st.selectbox(
-                        "Analyst verdict",
-                        options=list(VALID_VERDICTS),
-                        index=verdict_idx,
-                        key="verdict_select",
-                    )
-                    new_notes = st.text_area(
-                        "Analyst triage notes",
-                        value=case_record.get("analyst_notes", ""),
-                        max_chars=2000,
-                        placeholder="Record header observations, false-positive rationale, or containment actions...",
-                        key="verdict_notes_input",
-                    )
-                    save_clicked = st.form_submit_button(
-                        "Save analyst verdict",
-                        type="primary",
-                        icon=":material/save:",
-                        width="stretch",
-                    )
-
-                if save_clicked:
-                    try:
-                        updated = update_case_verdict(
-                            case_id=selected_id,
-                            verdict=new_verdict,
-                            analyst_notes=new_notes,
-                            analyst=current_analyst,
+                    if case_record.get("analyst_notes"):
+                        st.caption(f"Analyst notes: {case_record['analyst_notes']}")
+                else:
+                    with st.form("analyst_verdict_form", border=False):
+                        current_verdict = case_record["verdict"]
+                        verdict_idx = (
+                            VALID_VERDICTS.index(current_verdict)
+                            if current_verdict in VALID_VERDICTS
+                            else 0
                         )
-                        if updated:
-                            logger.info(
-                                "Updated verdict case_id=%s verdict=%s analyst=%s",
-                                selected_id,
-                                new_verdict,
-                                current_analyst,
+                        new_verdict = st.selectbox(
+                            "Analyst verdict",
+                            options=list(VALID_VERDICTS),
+                            index=verdict_idx,
+                            key="verdict_select",
+                        )
+                        new_notes = st.text_area(
+                            "Analyst triage notes",
+                            value=case_record.get("analyst_notes", ""),
+                            max_chars=2000,
+                            placeholder="Record header observations, false-positive rationale, or containment actions...",
+                            key="verdict_notes_input",
+                        )
+                        save_clicked = st.form_submit_button(
+                            "Save analyst verdict",
+                            type="primary",
+                            icon=":material/save:",
+                            width="stretch",
+                        )
+
+                    if save_clicked:
+                        try:
+                            updated = update_case_verdict(
+                                case_id=selected_id,
+                                verdict=new_verdict,
+                                analyst_notes=new_notes,
+                                analyst=current_analyst,
+                                organization_id=active_org_id,
+                                reviewer_user_id=auth_ctx.user_id,
+                                auth_context=auth_ctx,
                             )
-                            st.cache_data.clear()
-                            st.success(f"Saved verdict '{new_verdict}' for {selected_id}.")
-                            st.rerun()
-                        else:
-                            st.error("Selected case could not be found in SQLite.")
-                    except Exception as exc:
-                        logger.exception("Failed updating verdict for case_id=%s", selected_id)
-                        st.error(f"Could not save verdict: {exc}", title="Database error")
+                            if updated:
+                                logger.info(
+                                    "Updated verdict case_id=%s verdict=%s analyst=%s",
+                                    selected_id,
+                                    new_verdict,
+                                    current_analyst,
+                                )
+                                st.cache_data.clear()
+                                st.success(f"Saved verdict '{new_verdict}' for {selected_id}.")
+                                st.rerun()
+                            else:
+                                st.error("Selected case could not be found in storage.")
+                        except AuthorizationError as auth_err:
+                            st.error(str(auth_err), title="Access denied")
+                        except Exception:
+                            logger.exception("Failed updating verdict for case_id=%s", selected_id)
+                            st.error(
+                                "Could not save verdict due to a database error. Check server logs or contact an administrator.",
+                                title="Database error",
+                            )
 
             # Defanged URLs, Static Attachments, and Cross-Case Correlation
             if url_items:
@@ -557,7 +789,9 @@ if page == "Dashboard":
                         alt="Static attachment metadata, SHA-256 hashes, and VirusTotal status",
                     )
 
-            case_corr = cached_correlate_iocs(active_db_key, case_id=selected_id)
+            case_corr = cached_correlate_iocs(
+                active_db_key, active_org_id, active_role_key, auth_ctx, case_id=selected_id
+            )
             with st.card("Cross-case IOC correlation", icon=":material/hub:"):
                 if case_corr:
                     corr_df = pd.DataFrame(case_corr)[
@@ -588,8 +822,12 @@ if page == "Dashboard":
 # -----------------------------
 elif page == "Email Investigation":
     st.header("Email investigation", anchor=False)
+    if not has_permission(auth_ctx.role, "investigate_email"):
+        st.error("Your role does not permit email uploads or new investigations.", title="Access denied")
+        st.stop()
+
     st.caption(
-        "Workflow: Upload .eml -> Validate -> Analyze headers, URLs & attachments -> Extract IOCs -> Optional Threat Intel -> Risk score -> Save to SQLite."
+        "Workflow: Upload .eml -> Validate -> Analyze headers, URLs & attachments -> Extract IOCs -> Optional Threat Intel -> Risk score -> Save to database."
     )
 
     uploaded_file = st.file_uploader(
@@ -599,15 +837,24 @@ elif page == "Email Investigation":
         help="Emails are parsed in temporary isolated storage and never executed.",
     )
 
+    org_intel_permitted = auth_ctx.allow_external_intel
     with st.container(border=True):
+        if not org_intel_permitted:
+            st.info(
+                "External threat intelligence lookups are disabled for your organization by policy "
+                "(allow_external_intel=False). Lookups to VirusTotal and URLScan.io are blocked "
+                "until enabled by an Organization Administrator.",
+                title="Organization external-intelligence policy",
+            )
         use_apis = st.checkbox(
             "Enable passive external threat intelligence lookups (VirusTotal / URLScan.io)",
             value=False,
+            disabled=not org_intel_permitted,
             key="enable_external_apis",
             help="Queries existing VirusTotal reports (hash/URL/domain) and historical URLScan records. Never uploads files.",
         )
         confirm_disclosure = True
-        if use_apis:
+        if use_apis and org_intel_permitted:
             st.warning(
                 "Enabling external threat intelligence transmits extracted URLs, domains, "
                 "and attachment SHA-256 hashes to third-party APIs. Do not enable this for "
@@ -620,9 +867,9 @@ elif page == "Email Investigation":
                 key="confirm_external_disclosure",
             )
         else:
-            st.caption("Offline static mode active: zero indicators leave this workstation.")
+            st.caption("Offline static mode active: zero indicators leave this system.")
 
-    can_start = uploaded_file is not None and (not use_apis or confirm_disclosure)
+    can_start = uploaded_file is not None and (not (use_apis and org_intel_permitted) or confirm_disclosure)
     if st.button(
         "Start investigation",
         type="primary",
@@ -642,22 +889,35 @@ elif page == "Email Investigation":
                 with tempfile.TemporaryDirectory() as temp_dir:
                     temp_path = Path(temp_dir) / "uploaded_email.eml"
                     temp_path.write_bytes(raw_bytes)
-                    report = run_triage(str(temp_path), use_apis=use_apis)
+                    report = run_triage_authorized(
+                        str(temp_path),
+                        auth_context=auth_ctx,
+                        use_apis=bool(use_apis and org_intel_permitted),
+                        db_path=active_db_path,
+                    )
 
+            intel_actually_used = bool(
+                use_apis
+                and report.get("domain_intel", {}).get("status") != "blocked_by_policy"
+            )
             case_id = save_case(
                 report=report,
                 safe_filename=validation["safe_filename"],
                 email_sha256=validation["email_sha256"],
                 analyst=current_analyst,
-                external_intel_enabled=use_apis,
+                external_intel_enabled=intel_actually_used,
+                organization_id=active_org_id,
+                created_by_user_id=auth_ctx.user_id,
+                auth_context=auth_ctx,
             )
             logger.info(
-                "Investigation completed case_id=%s file=%s sha256=%s score=%s external_intel=%s analyst=%s",
+                "Investigation completed case_id=%s org=%s file=%s sha256=%s score=%s external_intel=%s analyst=%s",
                 case_id,
+                active_org_id,
                 validation["safe_filename"],
                 validation["email_sha256"][:16],
                 report.get("risk_assessment", {}).get("risk_score"),
-                use_apis,
+                intel_actually_used,
                 current_analyst,
             )
             st.session_state.selected_case_id = case_id
@@ -666,13 +926,15 @@ elif page == "Email Investigation":
             st.success(
                 f"Investigation saved under {case_id}. Review findings below or on the Dashboard."
             )
+        except AuthorizationError as auth_err:
+            st.error(str(auth_err), title="Access denied")
         except ValueError as val_err:
             logger.warning("Upload validation rejected file=%s reason=%s", uploaded_file.name, val_err)
             st.error(str(val_err), title="Invalid email upload")
         except Exception:
             logger.exception("Unexpected failure during investigation file=%s", uploaded_file.name)
             st.error(
-                "An unexpected error occurred while analyzing the email. Check logs/vphishing.log for details.",
+                "An unexpected error occurred while analyzing the email. Check application logs for details.",
                 title="Investigation failed",
             )
 
@@ -681,27 +943,40 @@ elif page == "Email Investigation":
         extracted_urls = last_report.get("ioc_results", {}).get("urls", [])
         if extracted_urls:
             with st.card("Optional URLScan.io private submission (explicit per-URL approval)", icon=":material/travel_explore:"):
-                chosen_url = st.selectbox(
-                    "Select a single URL to submit to URLScan.io (private scan)",
-                    options=extracted_urls,
-                    key="urlscan_submit_target",
-                )
-                confirm_url_sub = st.checkbox(
-                    "I explicitly approve submitting this specific URL to URLScan.io",
-                    value=False,
-                    key="confirm_single_urlscan_submit",
-                )
-                if st.button(
-                    "Submit selected URL",
-                    disabled=not confirm_url_sub,
-                    icon=":material/send:",
-                    key="submit_single_urlscan_btn",
-                ):
-                    sub_res = submit_urlscan(chosen_url, confirm_submit=True)
-                    if sub_res.get("status") == "submitted":
-                        st.success(f"Submitted private scan. Result URL: {sub_res.get('result_url')}")
-                    else:
-                        st.warning(f"URLScan status: {sub_res.get('status')} — {sub_res.get('message') or sub_res.get('reason')}")
+                if not org_intel_permitted:
+                    st.caption("Disabled by organization external-intelligence policy.")
+                else:
+                    chosen_url = st.selectbox(
+                        "Select a single URL to submit to URLScan.io (private scan)",
+                        options=extracted_urls,
+                        key="urlscan_submit_target",
+                    )
+                    confirm_url_sub = st.checkbox(
+                        "I explicitly approve submitting this specific URL to URLScan.io",
+                        value=False,
+                        key="confirm_single_urlscan_submit",
+                    )
+                    if st.button(
+                        "Submit selected URL",
+                        disabled=not confirm_url_sub,
+                        icon=":material/send:",
+                        key="submit_single_urlscan_btn",
+                    ):
+                        try:
+                            sub_res = submit_urlscan_authorized(
+                                chosen_url,
+                                auth_context=auth_ctx,
+                                confirm_submit=True,
+                                db_path=active_db_path,
+                            )
+                            if sub_res.get("status") == "submitted":
+                                st.success(f"Submitted private scan. Result URL: {sub_res.get('result_url')}")
+                            else:
+                                st.warning(
+                                    f"URLScan status: {sub_res.get('status')} — {sub_res.get('message') or sub_res.get('reason')}"
+                                )
+                        except AuthorizationError as auth_err:
+                            st.error(str(auth_err), title="Access denied")
 
 
 # -----------------------------
@@ -730,7 +1005,16 @@ elif page == "IOC Tracker":
         rep_filter = f3.selectbox("Reputation", rep_filter_opts, key="ioc_rep_filter")
         search_ioc = f4.text_input("Search IOC", key="ioc_search_input", placeholder="domain, URL, hash...")
 
-        ioc_rows = cached_list_iocs(active_db_key, case_filter, type_filter, rep_filter, search_ioc)
+        ioc_rows = cached_list_iocs(
+            active_db_key,
+            active_org_id,
+            active_role_key,
+            auth_ctx,
+            case_filter,
+            type_filter,
+            rep_filter,
+            search_ioc,
+        )
         if not ioc_rows:
             st.info("No IOCs match the current filters.")
         else:
@@ -775,9 +1059,13 @@ elif page == "IOC Tracker":
                 file_name="vphishing_iocs.csv",
                 mime="text/csv",
                 icon=":material/download:",
+                on_click=_audit_export,
+                args=(auth_ctx, active_db_key, "ioc_csv_exported", "iocs", f"rows={len(df)}"),
             )
 
-        correlations = cached_correlate_iocs(active_db_key)
+        correlations = cached_correlate_iocs(
+            active_db_key, active_org_id, active_role_key, auth_ctx
+        )
         with st.card("Cross-case IOC correlations (repeated indicators)", icon=":material/hub:"):
             if correlations:
                 corr_df = pd.DataFrame(correlations)[
@@ -816,9 +1104,16 @@ elif page == "Reports":
             options=case_options,
             key="report_case_select",
         )
-        case_record = cached_get_case(selected_id, active_db_key)
+        case_record = cached_get_case(
+            selected_id, active_db_key, active_org_id, active_role_key, auth_ctx
+        )
         if case_record:
-            structured = build_structured_report(case_record)
+            structured = build_structured_report(
+                case_record,
+                db_path=active_db_path,
+                organization_id=active_org_id,
+                auth_context=auth_ctx,
+            )
             st.write(
                 f"**Case ID:** `{case_record['case_id']}` | "
                 f"**Sender:** `{structured['email_sender']}` | "
@@ -834,6 +1129,8 @@ elif page == "Reports":
                 mime="application/json",
                 icon=":material/download:",
                 width="stretch",
+                on_click=_audit_export,
+                args=(auth_ctx, active_db_key, "report_exported", "case", case_record["case_id"]),
             )
             dl2.download_button(
                 "Download raw triage payload (JSON)",
@@ -842,10 +1139,265 @@ elif page == "Reports":
                 mime="application/json",
                 icon=":material/download:",
                 width="stretch",
+                on_click=_audit_export,
+                args=(auth_ctx, active_db_key, "raw_report_exported", "case", case_record["case_id"]),
             )
 
             with st.expander("Preview structured SOC report"):
                 st.json(structured)
+
+
+# -----------------------------
+# ORGANIZATION ADMINISTRATION PAGE
+# -----------------------------
+elif page == "Organization Admin":
+    st.header("Organization administration", anchor=False)
+    can_manage_org = (
+        has_permission(auth_ctx.role, "manage_members")
+        or has_permission(auth_ctx.role, "manage_org_settings")
+    )
+    if not (can_manage_org or auth_ctx.is_platform_admin):
+        st.error("Administrator privileges are required.", title="Access denied")
+        st.stop()
+
+    org_record = get_organization(active_org_id, db_path=active_db_path)
+    if org_record:
+        with st.card("Active organization details", icon=":material/corporate_fare:"):
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Organization", str(org_record.get("name", "")), border=True)
+            c2.metric("Slug", str(org_record.get("slug", "")), border=True)
+            c3.metric(
+                "External Intel Policy",
+                "Allowed" if org_record.get("allow_external_intel") else "Disabled",
+                border=True,
+            )
+            st.caption(
+                f"Organization ID: `{org_record['id']}` | "
+                f"Auth0 Org ID: `{org_record.get('auth0_org_id') or 'Not bound'}`"
+            )
+
+        if has_permission(auth_ctx.role, "manage_org_settings"):
+            with st.card("External threat intelligence policy", icon=":material/policy:"):
+                with st.form("org_intel_policy_form", border=False):
+                    intel_toggle = st.checkbox(
+                        "Allow analysts in this organization to run VirusTotal / URLScan.io lookups",
+                        value=bool(org_record.get("allow_external_intel", 0)),
+                        key="org_allow_external_intel_toggle",
+                    )
+                    policy_saved = st.form_submit_button("Save policy", type="primary")
+                if policy_saved:
+                    try:
+                        update_organization_settings(
+                            auth_ctx,
+                            allow_external_intel=intel_toggle,
+                            db_path=active_db_path,
+                        )
+                        st.cache_data.clear()
+                        st.success("Updated organization external-intelligence policy.")
+                        st.rerun()
+                    except (AuthorizationError, ValueError) as err:
+                        st.error(str(err))
+
+    if has_permission(auth_ctx.role, "manage_members"):
+        with st.card("Organization members & roles", icon=":material/group:"):
+            try:
+                members = list_organization_members(auth_ctx, db_path=active_db_path)
+            except AuthorizationError as err:
+                st.error(str(err))
+                members = []
+
+            if members:
+                mem_df = pd.DataFrame(members)[
+                    ["email", "display_name", "role", "is_active", "last_login_at", "assigned_at"]
+                ].rename(
+                    columns={
+                        "email": "Email",
+                        "display_name": "Name",
+                        "role": "Role",
+                        "is_active": "Active",
+                        "last_login_at": "Last Login (UTC)",
+                        "assigned_at": "Assigned (UTC)",
+                    }
+                )
+                st.dataframe(mem_df, hide_index=True, alt="Organization members and RBAC roles")
+            else:
+                st.caption("No database-backed members assigned to this organization yet.")
+
+            with st.form("add_org_member_form", border=True):
+                st.subheader("Add existing user to organization", anchor=False)
+                add_email = st.text_input("User email (must have authenticated via Auth0 first)", key="add_member_email")
+                add_role = st.selectbox("Organization role", options=list(VALID_ORG_ROLES), index=1, key="add_member_role")
+                add_submitted = st.form_submit_button("Add member", type="primary")
+            if add_submitted:
+                try:
+                    add_organization_member(
+                        auth_ctx,
+                        user_email=add_email,
+                        role=add_role,
+                        db_path=active_db_path,
+                    )
+                    st.cache_data.clear()
+                    st.success(f"Added {add_email.strip().lower()} as '{add_role}'.")
+                    st.rerun()
+                except (AuthorizationError, ValueError) as err:
+                    st.error(str(err))
+
+            if members:
+                member_labels = {
+                    m["user_id"]: f"{m['email']} ({m['role']})"
+                    for m in members
+                }
+                member_ids = list(member_labels.keys())
+                with st.form("update_member_role_form", border=True):
+                    st.subheader("Update member role", anchor=False)
+                    upd_uid = st.selectbox(
+                        "Select member",
+                        options=member_ids,
+                        format_func=lambda uid: member_labels.get(uid, uid),
+                        key="update_member_uid",
+                    )
+                    upd_role = st.selectbox(
+                        "New role",
+                        options=list(VALID_ORG_ROLES),
+                        index=1,
+                        key="update_member_new_role",
+                    )
+                    upd_submitted = st.form_submit_button("Update role")
+                if upd_submitted:
+                    try:
+                        update_organization_member_role(
+                            auth_ctx,
+                            target_user_id=upd_uid,
+                            new_role=upd_role,
+                            db_path=active_db_path,
+                        )
+                        st.cache_data.clear()
+                        st.success("Member role updated.")
+                        st.rerun()
+                    except (AuthorizationError, ValueError) as err:
+                        st.error(str(err))
+
+                with st.form("remove_member_form", border=True):
+                    st.subheader("Remove organization membership", anchor=False)
+                    rem_uid = st.selectbox(
+                        "Member to remove",
+                        options=member_ids,
+                        format_func=lambda uid: member_labels.get(uid, uid),
+                        key="member_to_remove_select",
+                    )
+                    confirm_rem = st.checkbox(
+                        "I confirm removing this user's membership from the active organization",
+                        value=False,
+                        key="confirm_remove_member",
+                    )
+                    rem_submitted = st.form_submit_button("Remove membership")
+                if rem_submitted:
+                    if not confirm_rem:
+                        st.warning("Confirm removal before deleting a membership.")
+                    else:
+                        try:
+                            removed = remove_organization_member(
+                                auth_ctx,
+                                target_user_id=rem_uid,
+                                db_path=active_db_path,
+                            )
+                            if removed:
+                                st.cache_data.clear()
+                                st.success("Membership removed.")
+                                st.rerun()
+                            else:
+                                st.warning("Membership was not found.")
+                        except (AuthorizationError, ValueError) as err:
+                            st.error(str(err))
+
+    if auth_ctx.is_platform_admin:
+        with st.card("Platform administration (organizations)", icon=":material/admin_panel_settings:"):
+            orgs = list_organizations_as_platform_admin(auth_ctx, db_path=active_db_path)
+            if orgs:
+                st.dataframe(
+                    pd.DataFrame(orgs)[["id", "slug", "name", "auth0_org_id", "allow_external_intel", "is_active"]],
+                    hide_index=True,
+                    alt="Registered tenant organizations",
+                )
+            with st.form("create_org_platform_form", border=True):
+                st.subheader("Create tenant organization", anchor=False)
+                new_org_name = st.text_input("Organization name", key="plat_org_name")
+                new_org_slug = st.text_input("Organization slug", key="plat_org_slug")
+                new_auth0_id = st.text_input("Auth0 Organization ID (optional)", key="plat_org_auth0")
+                new_org_intel = st.checkbox("Allow external intel lookups", value=False, key="plat_org_intel")
+                create_org_btn = st.form_submit_button("Create organization", type="primary")
+            if create_org_btn:
+                try:
+                    created = create_organization_as_platform_admin(
+                        auth_ctx,
+                        name=new_org_name,
+                        slug=new_org_slug,
+                        auth0_org_id=new_auth0_id or None,
+                        allow_external_intel=new_org_intel,
+                        db_path=active_db_path,
+                    )
+                    st.cache_data.clear()
+                    st.success(f"Created organization {created['name']} ({created['id']}).")
+                    st.rerun()
+                except (AuthorizationError, ValueError) as err:
+                    st.error(str(err))
+
+
+# -----------------------------
+# AUDIT LOGS PAGE
+# -----------------------------
+elif page == "Audit Logs":
+    st.header("Organization audit logs", anchor=False)
+    if not has_permission(auth_ctx.role, "view_audit_logs"):
+        st.error("Administrator privileges are required to view audit logs.", title="Access denied")
+        st.stop()
+
+    try:
+        raw_logs = list_audit_logs_authorized(auth_ctx, limit=300, db_path=active_db_path)
+    except AuthorizationError as err:
+        st.error(str(err), title="Access denied")
+        raw_logs = []
+
+    if not raw_logs:
+        st.info("No audit events recorded for this organization yet.")
+    else:
+        actions = ["All actions"] + sorted({row["action"] for row in raw_logs if row.get("action")})
+        c1, c2 = st.columns(2)
+        action_flt = c1.selectbox("Filter action", options=actions, key="audit_action_filter")
+        outcome_flt = c2.selectbox(
+            "Filter outcome",
+            options=["All outcomes", "success", "denied"],
+            key="audit_outcome_filter",
+        )
+        filtered_logs = [
+            row
+            for row in raw_logs
+            if (action_flt == "All actions" or row["action"] == action_flt)
+            and (outcome_flt == "All outcomes" or row["outcome"] == outcome_flt)
+        ]
+        if not filtered_logs:
+            st.info("No audit events match the selected filters.")
+        else:
+            audit_df = pd.DataFrame(
+                [
+                    {
+                        "Timestamp (UTC)": r["created_at"],
+                        "Actor": r["actor_email"],
+                        "Action": r["action"],
+                        "Resource Type": r["resource_type"],
+                        "Resource ID": r["resource_id"],
+                        "Outcome": r["outcome"],
+                        "Details": json.dumps(r.get("details") or {}),
+                    }
+                    for r in filtered_logs
+                ]
+            )
+            st.dataframe(
+                audit_df,
+                hide_index=True,
+                alt="Read-only organization-scoped security audit logs",
+            )
+            st.caption("Audit logs are append-only and strictly scoped to the active organization.")
 
 # -----------------------------
 # FOOTER

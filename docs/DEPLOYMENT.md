@@ -1,43 +1,38 @@
 # VPhishing Deployment Guide
 
-## 1. Local Windows Deployment (Analyst Workstation)
+This guide covers:
+1. Local workstation development (single-analyst SQLite mode)
+2. PostgreSQL setup and explicit schema migrations
+3. Auth0 OIDC configuration (local vs. Render callbacks)
+4. Free-tier Render demonstration deployment (`render.yaml`)
+5. Production SaaS requirements, backup/recovery, and security controls
 
-1. **Install Python 3.11+** and verify:
-   ```powershell
-   python --version
-   ```
-2. **Clone and enter the repository:**
-   ```powershell
-   git clone <YOUR_GITHUB_REPOSITORY_URL>
-   cd VPhishing
-   ```
-3. **Create and activate a virtual environment:**
-   ```powershell
-   python -m venv venv
-   .\venv\Scripts\Activate.ps1
-   ```
-4. **Install dependencies:**
-   ```powershell
-   pip install -r requirements.txt
-   ```
-5. **Configure optional API keys:**
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-   Edit `.env` to add `VT_API_KEY` and `URLSCAN_API_KEY` if you intend to run online lookups. When `VPHISHING_DB_PATH` is unset, VPhishing preserves and uses `data/vphishing_cases.db`.
-6. **Run automated tests:**
-   ```powershell
-   python -m unittest discover -s tests -v
-   ```
-7. **Launch Streamlit locally (bound to `127.0.0.1`):**
-   ```powershell
-   streamlit run app.py
-   ```
+> **Important Distinction — Free Demo vs. Production SaaS:**
+> - **Free Portfolio Demonstration:** Uses Render's `free` Web Service (`plan: free`) with no paid compute or persistent disk, paired with a free PostgreSQL tier. Render Free sleeps after inactivity (cold starts), and free Render PostgreSQL databases **expire after 30 days** (external free tiers also enforce strict storage/uptime limits). **Do not treat a free PostgreSQL database as permanent.**
+> - **Production Multi-Tenant SaaS:** Requires an always-on Render instance tier, a durable managed PostgreSQL plan with automated daily backups and point-in-time recovery, strict Auth0 Organizations/RBAC provisioning, and an operational incident-response runbook.
 
 ---
 
-## 2. Linux Deployment
+## 1. Local Development Setup (Windows & Linux)
 
+Local workstation mode preserves your local SQLite database (`data/vphishing_cases.db`) without requiring PostgreSQL or Auth0 when `VPHISHING_ENV` is unset or `development`.
+
+### Windows (PowerShell)
+```powershell
+git clone <YOUR_GITHUB_REPOSITORY_URL>
+cd VPhishing
+
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+
+pip install -r requirements.txt
+Copy-Item .env.example .env  # Optional: add VT_API_KEY / URLSCAN_API_KEY
+
+python -m unittest discover -s tests -v
+streamlit run app.py
+```
+
+### Linux / macOS
 ```bash
 git clone <YOUR_GITHUB_REPOSITORY_URL>
 cd VPhishing
@@ -46,71 +41,130 @@ python3 -m venv venv
 source venv/bin/activate
 
 pip install -r requirements.txt
-cp .env.example .env  # Optional: populate VT_API_KEY / URLSCAN_API_KEY
+cp .env.example .env  # Optional: add VT_API_KEY / URLSCAN_API_KEY
 
 python3 -m unittest discover -s tests -v
 streamlit run app.py
 ```
 
+- Localhost Streamlit binds strictly to `127.0.0.1` (configured in [`.streamlit/config.toml`](../.streamlit/config.toml)).
+- Local CLI triage (`python main.py analyze <eml>`) works only in local development mode (`org_local_default`) and fails closed when `VPHISHING_ENV=production`, `RENDER=true`, or `DATABASE_URL` is configured.
+
 ---
 
-## 3. Render Deployment Guide (Free-Tier Demonstration Configuration)
+## 2. Environment Variables Reference
 
-VPhishing includes a [`render.yaml`](../render.yaml) Blueprint configured for a **Render Free** Web Service demonstration with mandatory fail-closed OIDC authentication and no paid compute plan or persistent disk.
+| Variable | Local Dev | Render Production / Demo | Purpose |
+|---|---|---|---|
+| `VPHISHING_ENV` | `development` (default) | `production` | Enables strict fail-closed Auth0 + PostgreSQL enforcement and disables auto-DDL |
+| `DATABASE_URL` | Unset (uses SQLite) | Required (`postgresql://...`) | Multi-tenant PostgreSQL connection string (`postgres://` normalized automatically) |
+| `VPHISHING_DB_PATH` | Optional (`data/vphishing_cases.db`) | Ignored in PG mode | Overrides local SQLite file path cleanly with parent directory creation |
+| `VPHISHING_LOG_PATH` | Optional (`logs/vphishing.log`) | Optional | Path for rotating operational logs (never stores secrets or email bodies) |
+| `VT_API_KEY` | Optional | Optional secret | VirusTotal API v3 key (blocked automatically if org `allow_external_intel=false`) |
+| `URLSCAN_API_KEY` | Optional | Optional secret | URLScan.io API key (blocked automatically if org `allow_external_intel=false`) |
+| `TEST_DATABASE_URL` | Optional (tests only) | Unset | Dedicated disposable PostgreSQL DB for `tests/test_postgres_integration.py` |
 
-> **Warning — Render Free Ephemeral Storage & Sleep Behavior:**
-> Render's `free` Web Service plan **does not include a persistent disk** and automatically **puts inactive services to sleep**. Whenever the service sleeps, spins down, restarts, or redeploys, the container's local filesystem is reset and **all SQLite database files, saved cases, IOCs, and logs stored on Render Free will be permanently lost**. Treat Render Free strictly as a temporary demonstration environment, and export important reports/CSVs before idle timeouts.
+---
 
-### Build & Start Commands
-- **Plan:** `free`
+## 3. PostgreSQL Setup & Explicit Migration Procedure
+
+Production multi-tenant VPhishing **requires PostgreSQL** via `DATABASE_URL` and **never automatically runs schema migrations or overwrites production data on web startup**.
+
+1. **Provision a PostgreSQL database:**
+   - For a **free demonstration**, attach a free PostgreSQL database (noting **Render Free PostgreSQL expires 30 days after creation**, and free external services have storage/sleep quotas).
+   - For **production SaaS**, provision a durable paid managed PostgreSQL database with SSL (`?sslmode=require`) and automated backups.
+2. **Validate connection before migrating:**
+   ```bash
+   python -m src.migrations check
+   ```
+3. **Run explicit schema migrations (one-time per deployment/release):**
+   ```bash
+   python -m src.migrations migrate
+   ```
+   This verifies `SELECT 1`, creates `organizations`, `users`, `memberships`, `cases`, `case_iocs`, `audit_logs`, and `schema_migrations` (with composite `(organization_id, case_id)` foreign-key constraints), and **never auto-creates default administrator accounts**.
+4. **Verify readiness:**
+   ```bash
+   python -m src.migrations check
+   ```
+5. *(Optional)* Copy existing local SQLite cases into a named PostgreSQL organization explicitly (non-destructive; never run automatically):
+   ```bash
+   python -m src.migrations migrate-sqlite --sqlite-path data/vphishing_cases.db --org-id org_your_id --org-slug your-org --org-name "Your SOC"
+   ```
+
+### Backup & Recovery Requirements
+- Perform scheduled logical backups using `pg_dump --format=custom --no-owner` against `DATABASE_URL` before any schema or platform upgrade.
+- Store encrypted backups outside the Render container and test restoration (`pg_restore`) into an isolated staging database periodically.
+- Never rely on local container filesystems or ephemeral SQLite files for multi-tenant persistence.
+
+---
+
+## 4. Auth0 OIDC Configuration
+
+VPhishing uses Auth0 OpenID Connect (OIDC) through `streamlit[auth]` (`Authlib`) and enforces `sub`, `email_verified == True`, finite `exp`, optional `iss`/`aud`, and DB-backed organization `memberships` on every request.
+
+### Required Auth0 Dashboard Settings
+Create a **Regular Web Application** in Auth0 and record:
+- **Auth0 Domain:** `your-tenant.us.auth0.com` (varies by region, e.g., `eu`, `au`)
+- **Client ID:** from Auth0 Application Settings
+- **Client Secret:** from Auth0 Application Settings
+- **OIDC Discovery URL:** `https://<your-auth0-domain>/.well-known/openid-configuration`
+- **Required OIDC Scopes:** `openid profile email` (configured automatically by Streamlit `st.login()`)
+
+### Local vs. Render URLs in Auth0 Application Settings
+
+| Setting | Local Development | Render Production / Demo (`vphishing-soc`) |
+|---|---|---|
+| **Allowed Callback URLs** | `http://localhost:8501/oauth2callback` | `https://vphishing-soc.onrender.com/oauth2callback` |
+| **Allowed Logout URLs** | `http://localhost:8501` | `https://vphishing-soc.onrender.com` |
+| **Allowed Web Origins** | `http://localhost:8501` | `https://vphishing-soc.onrender.com` |
+
+### Generating `cookie_secret` & Mounting `.streamlit/secrets.toml`
+Generate a strong random 64-hex-character cookie signing key locally (never commit this value):
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Populate `.streamlit/secrets.toml` from [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example):
+```toml
+[auth]
+redirect_uri = "https://vphishing-soc.onrender.com/oauth2callback"
+cookie_secret = "<64-char-random-hex-secret>"
+client_id = "<your-auth0-client-id>"
+client_secret = "<your-auth0-client-secret>"
+server_metadata_url = "https://<your-auth0-domain>/.well-known/openid-configuration"
+
+[auth.logout_params]
+client_id = "<your-auth0-client-id>"
+returnTo = "https://vphishing-soc.onrender.com"
+```
+- **Local testing with Auth0:** place in local `.streamlit/secrets.toml` with `http://localhost:8501/oauth2callback` (`.gitignore` excludes both `secrets.toml` and `.streamlit/secrets.toml`).
+- **Render deployment:** in Render Dashboard → **Environment** → **Secret Files**, add a file with **FILENAME:** `secrets.toml` (Render does not allow `/` in Secret File names; [`.streamlit/config.toml`](../.streamlit/config.toml) loads `/etc/secrets/secrets.toml` and `secrets.toml` automatically) using `redirect_uri = "https://vphishing-soc.onrender.com/oauth2callback"`.
+
+---
+
+## 5. Render Deployment Steps (Free Demonstration Tier)
+
+[`render.yaml`](../render.yaml) is preconfigured with **zero paid resources** (`plan: free`, no persistent disk):
+
+- **Runtime:** Python (`3.13.7`)
 - **Build Command:** `pip install -r requirements.txt`
 - **Start Command:**
   ```bash
   streamlit run app.py --server.address 0.0.0.0 --server.port $PORT --server.headless true
   ```
+- **Health Check:** `/_stcore/health` (native Streamlit HTTP `200 OK` returning `ok` without executing app business logic or leaking database/secret details).
+- **Environment Variables to set manually on Render:**
+  - `VPHISHING_ENV=production`
+  - `DATABASE_URL=<your-postgresql-connection-string>`
+  - Optional: `VT_API_KEY`, `URLSCAN_API_KEY`
+- **Secret File to mount on Render:** `secrets.toml` (flat filename in Render Secret Files, containing the Auth0 `[auth]` block above).
+- **Pre-launch migration:** run `python -m src.migrations migrate` against `DATABASE_URL` before opening the app, and explicitly provision your initial organization / platform admin record in DB (no default admin credentials exist).
 
-### Configurable SQLite Database Path (Temporary on Render Free)
-- **Database Path (`VPHISHING_DB_PATH`):** `/tmp/vphishing/vphishing_cases.db` in [`render.yaml`](../render.yaml) (or unset to use the container's temporary `data/vphishing_cases.db` path).
-- **Log Path (`VPHISHING_LOG_PATH`):** `/tmp/vphishing/vphishing.log` in [`render.yaml`](../render.yaml).
-- **Important:** Never upload or copy your local `data/vphishing_cases.db` to Git or Render. On Render Free, SQLite case management still functions per live session/instance lifetime using `VPHISHING_DB_PATH`, but the data is temporary and vanishes when the container sleeps or restarts. Local analyst workstations continue preserving `data/vphishing_cases.db` when `VPHISHING_DB_PATH` is unset.
+---
 
-### Required Environment Variables in Render
-| Variable | Value / Setting | Notes |
-|---|---|---|
-| `VPHISHING_ENV` | `production` | Forces mandatory fail-closed OIDC authentication (no unauthenticated fallback) |
-| `VPHISHING_DB_PATH` | `/tmp/vphishing/vphishing_cases.db` | Temporary SQLite path for Render Free demonstration sessions |
-| `VPHISHING_LOG_PATH` | `/tmp/vphishing/vphishing.log` | Temporary rotating log path on Render Free |
-| `VT_API_KEY` | *(Optional secret)* | VirusTotal API v3 key |
-| `URLSCAN_API_KEY` | *(Optional secret)* | URLScan.io API key |
-
-### Mandatory OIDC Authentication Setup on Render
-When `RENDER=true` or `VPHISHING_ENV=production`, VPhishing **fails closed** and blocks all dashboard pages until valid OIDC `[auth]` settings are provided:
-
-1. Register an OIDC application with your identity provider (e.g., Google, Microsoft Entra ID, Okta, or Auth0) and configure the Authorized Redirect URI:
-   ```text
-   https://<your-render-service>.onrender.com/oauth2callback
-   ```
-2. In Render Dashboard → **Environment** → **Secret Files**, add `.streamlit/secrets.toml` (based on [`.streamlit/secrets.toml.example`](../.streamlit/secrets.toml.example)):
-   ```toml
-   [auth]
-   redirect_uri = "https://<your-render-service>.onrender.com/oauth2callback"
-   cookie_secret = "<64-char-random-hex-secret>"
-   client_id = "<your-oidc-client-id>"
-   client_secret = "<your-oidc-client-secret>"
-   server_metadata_url = "https://accounts.google.com/.well-known/openid-configuration"
-   allowed_analysts = ["soc.analyst@yourdomain.com"]
-   ```
-3. `streamlit[auth]` in `requirements.txt` installs `Authlib` for `st.login()` / `st.user` session handling. Authenticated user emails (`st.user.email`) are automatically recorded as the analyst on every saved case and verdict update.
-
-### Health Check
-- **Endpoint:** `/_stcore/health` (`healthCheckPath: /_stcore/health` in `render.yaml`).
-- Streamlit serves `GET /_stcore/health` with HTTP `200 OK` (`ok`) natively without running `app.py` or exposing any database contents, secrets, or case data.
-
-### Proxy, Cookie & Security Notes
-- Render terminates HTTPS at its edge proxy and forwards requests to Streamlit over `$PORT`. Using `https://<service>.onrender.com/oauth2callback` in `redirect_uri` ensures OIDC callbacks match the external HTTPS origin.
-- `.streamlit/config.toml` explicitly enables `enableXsrfProtection = true`, `enableCORS = true`, `maxUploadSize = 10`, and disables `browser.gatherUsageStats`.
-
-### Deployment Limitations
-- **Render Free Ephemeral Storage & Sleep:** Render Free has no persistent disk and sleeps after periods of inactivity, causing cold-start delays and complete loss of temporary SQLite case files and logs on restart/sleep/redeploy.
-- **SQLite Concurrency:** SQLite works for single-instance demonstrations, but durable multi-session persistence or horizontal scaling requires migrating `src/case_store.py` to an external managed database (such as PostgreSQL).
-- **External API Privacy:** Enabling Threat Intel lookups on a hosted instance still transmits extracted URLs, domains, and SHA-256 hashes from the Render service to VirusTotal / URLScan.io.
+## 6. Security Verification Summary
+- **Fail-Closed Production Startup:** Missing Auth0 secrets OR missing/unmigrated PostgreSQL `DATABASE_URL` stops execution cleanly before rendering dashboard navigation or reading any data.
+- **No Auto-Created Default Admins:** No hardcoded username/password or default `platform_admin` / `organization_admin` user is created automatically in production.
+- **Debug Mode Disabled:** [`.streamlit/config.toml`](../.streamlit/config.toml) sets `showErrorDetails = "none"` and `toolbarMode = "minimal"`, and database connection/query failures return sanitized errors without credentials or DSNs.
+- **Tenant & RBAC Isolation:** Server-derived `AuthContext` validates Auth0 claims (`sub`, `email_verified`, finite `exp`), verifies live DB membership on backend operations, partitions `@st.cache_data` by `(storage_key, organization_id, role_key)`, and enforces org-level `allow_external_intel` policies with append-only `audit_logs`.
+- **PostgreSQL Integration Verification:** Run `TEST_DATABASE_URL="postgresql://..." python -m unittest tests/test_postgres_integration.py -v` against a disposable test database before production rollout.

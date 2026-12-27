@@ -1,3 +1,9 @@
+"""DEPRECATED legacy Phase 10 SQLite helper.
+
+Use `src/case_store.py` (with `src/migrations.py`) for all VPhishing persistence.
+That layer provides multi-tenant `organization_id` isolation, RBAC memberships,
+audit logging, and dual SQLite/PostgreSQL backend support.
+"""
 
 import sqlite3
 import json
