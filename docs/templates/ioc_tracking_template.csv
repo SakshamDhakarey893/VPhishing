@@ -1,0 +1,2 @@
+case_id,investigated_at,ioc_type,ioc_value,source,reputation,provider,detection_info,analyst_notes
+CASE-YYYYMMDD-00000000,2026-12-27T00:00:00Z,urls,hxxps://example[.]com/login,Email Body / URL Extractor,suspicious,offline,Potentially sensitive keyword found: login,Replace with actual case IOC

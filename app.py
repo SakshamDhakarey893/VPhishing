@@ -20,6 +20,8 @@ if str(SRC_PATH) not in sys.path:
 from case_store import (  # noqa: E402
     MAX_EML_SIZE_BYTES,
     VALID_VERDICTS,
+    build_structured_report,
+    correlate_iocs,
     get_case,
     get_logger,
     init_case_db,
@@ -31,6 +33,7 @@ from case_store import (  # noqa: E402
     validate_uploaded_eml,
 )
 from email_triage import run_triage  # noqa: E402
+from url_analyzer import submit_urlscan  # noqa: E402
 
 logger = get_logger()
 init_case_db()
@@ -106,7 +109,7 @@ def _enforce_access_control() -> str:
 
 @st.cache_data(ttl=10)
 def cached_list_cases() -> list[dict[str, Any]]:
-    return list_cases(limit=200)
+    return list_cases(limit=500)
 
 
 @st.cache_data(ttl=10)
@@ -115,8 +118,42 @@ def cached_get_case(case_id: str) -> dict[str, Any] | None:
 
 
 @st.cache_data(ttl=10)
-def cached_list_iocs(case_id: str, ioc_type: str) -> list[dict[str, Any]]:
-    return list_all_iocs(case_id=case_id, ioc_type=ioc_type)
+def cached_list_iocs(
+    case_id: str = "All cases",
+    ioc_type: str = "All types",
+    reputation: str = "All reputations",
+    search: str = "",
+) -> list[dict[str, Any]]:
+    return list_all_iocs(
+        case_id=case_id,
+        ioc_type=ioc_type,
+        reputation=reputation,
+        search=search,
+    )
+
+
+@st.cache_data(ttl=10)
+def cached_correlate_iocs(case_id: str | None = None) -> list[dict[str, Any]]:
+    return correlate_iocs(case_id=case_id)
+
+
+def _render_bar_chart(df: pd.DataFrame, title: str, icon: str, alt: str) -> None:
+    """Render an ECharts bar chart inside a titled card."""
+    with st.card(title, icon=icon):
+        if df.empty:
+            st.caption("No data available yet.")
+        else:
+            st.echarts_chart(
+                {
+                    "tooltip": {"trigger": "axis"},
+                    "dataset": {"source": df},
+                    "xAxis": {"type": "category"},
+                    "yAxis": {"type": "value", "minInterval": 1},
+                    "series": [{"type": "bar"}],
+                },
+                height=210,
+                alt=alt,
+            )
 
 
 # -----------------------------
@@ -128,8 +165,8 @@ current_analyst = _enforce_access_control()
 # -----------------------------
 # HEADER & SIDEBAR
 # -----------------------------
-st.title("VPhishing", anchor=False)
-st.caption("Phishing email analysis, case triage, and threat intelligence platform.")
+st.title("VPhishing SOC Platform", anchor=False)
+st.caption("Phishing email triage, IOC enrichment, cross-case correlation, and threat intelligence.")
 st.divider()
 
 with st.sidebar:
@@ -160,7 +197,7 @@ if all_cases and (
 # DASHBOARD PAGE
 # -----------------------------
 if page == "Dashboard":
-    st.header("Investigation dashboard", anchor=False)
+    st.header("SOC investigation dashboard", anchor=False)
 
     if not all_cases:
         st.info(
@@ -168,43 +205,176 @@ if page == "Dashboard":
             title="No cases recorded",
         )
     else:
+        all_iocs = cached_list_iocs()
+        unique_ioc_count = len({(r["ioc_type"], r["ioc_value"]) for r in all_iocs})
         total_cases = len(all_cases)
-        malicious_cnt = sum(1 for c in all_cases if c["verdict"] == "Malicious")
         pending_cnt = sum(1 for c in all_cases if c["verdict"] == "Pending analyst review")
-        high_crit_cnt = sum(1 for c in all_cases if c["priority"] in {"HIGH", "CRITICAL"})
+        malicious_cnt = sum(1 for c in all_cases if c["verdict"] == "Malicious")
+        suspicious_cnt = sum(1 for c in all_cases if c["verdict"] == "Suspicious")
+        benign_cnt = sum(1 for c in all_cases if c["verdict"] == "Benign")
+        high_risk_cnt = sum(
+            1 for c in all_cases if c["priority"] in {"HIGH", "CRITICAL"} or c["risk_score"] >= 50
+        )
 
         with st.container(horizontal=True):
             st.metric("Total cases", total_cases, border=True)
-            st.metric("Malicious verdicts", malicious_cnt, border=True)
             st.metric("Pending review", pending_cnt, border=True)
-            st.metric("High / Critical priority", high_crit_cnt, border=True)
+            st.metric("Malicious", malicious_cnt, border=True)
+            st.metric("Suspicious", suspicious_cnt, border=True)
+            st.metric("Benign", benign_cnt, border=True)
+            st.metric("High risk", high_risk_cnt, border=True, help="Cases scored >= 50 or marked HIGH/CRITICAL")
+            st.metric("Unique IOCs", unique_ioc_count, border=True)
 
-        verdict_counts = (
-            pd.DataFrame(all_cases)["verdict"]
-            .value_counts()
-            .rename_axis("Verdict")
-            .reset_index(name="Count")
+        cases_df = pd.DataFrame(all_cases)
+        verdict_df = (
+            cases_df["verdict"].value_counts().rename_axis("Verdict").reset_index(name="Count")
         )
-        with st.card("Verdict distribution", icon=":material/donut_large:"):
-            st.echarts_chart(
-                {
-                    "tooltip": {"trigger": "item"},
-                    "dataset": {"source": verdict_counts},
-                    "xAxis": {"type": "category"},
-                    "yAxis": {"type": "value", "minInterval": 1},
-                    "series": [{"type": "bar", "name": "Cases"}],
-                },
-                height=220,
-                alt="Bar chart showing number of investigated cases by analyst verdict",
+        priority_df = (
+            cases_df["priority"].value_counts().rename_axis("Priority").reset_index(name="Count")
+        )
+        cases_df["date"] = cases_df["created_at"].str.slice(0, 10)
+        timeline_df = (
+            cases_df.groupby("date", as_index=False)["case_id"]
+            .count()
+            .rename(columns={"date": "Date", "case_id": "Cases"})
+            .sort_values("Date")
+        )
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            _render_bar_chart(
+                verdict_df,
+                "Cases by verdict",
+                ":material/gavel:",
+                "Bar chart of investigated cases grouped by analyst verdict",
+            )
+        with c2:
+            _render_bar_chart(
+                priority_df,
+                "Cases by priority",
+                ":material/priority_high:",
+                "Bar chart of investigated cases grouped by automated risk priority",
+            )
+        with c3:
+            _render_bar_chart(
+                timeline_df,
+                "Cases over time",
+                ":material/calendar_month:",
+                "Bar chart showing number of cases investigated per day",
             )
 
-        case_options = [c["case_id"] for c in all_cases]
+        if all_iocs:
+            ioc_df = pd.DataFrame(all_iocs)
+            ioc_type_df = (
+                ioc_df["ioc_type"].value_counts().rename_axis("IOC Type").reset_index(name="Count")
+            )
+            rep_df = (
+                ioc_df["reputation"]
+                .value_counts()
+                .rename_axis("Reputation")
+                .reset_index(name="Count")
+            )
+            ic1, ic2 = st.columns(2)
+            with ic1:
+                _render_bar_chart(
+                    ioc_type_df,
+                    "IOC distribution by type",
+                    ":material/fingerprint:",
+                    "Bar chart of extracted Indicators of Compromise by type",
+                )
+            with ic2:
+                _render_bar_chart(
+                    rep_df,
+                    "Threat intelligence detection distribution",
+                    ":material/radar:",
+                    "Bar chart showing IOC reputation counts across offline and threat intel results",
+                )
+
+        # Case Management Filters & History
+        with st.card("Case management & search", icon=":material/manage_search:"):
+            f1, f2, f3, f4 = st.columns(4)
+            search_case_id = f1.text_input("Search Case ID", key="flt_case_id", placeholder="CASE-...")
+            search_sender = f2.text_input("Search sender", key="flt_sender", placeholder="sender@domain")
+            filter_verdict = f3.selectbox(
+                "Filter verdict", ["All"] + list(VALID_VERDICTS), key="flt_verdict"
+            )
+            filter_priority = f4.selectbox(
+                "Filter priority", ["All", "CRITICAL", "HIGH", "MEDIUM", "LOW"], key="flt_priority"
+            )
+
+            s1, s2 = st.columns(2)
+            date_options = ["All dates"] + sorted(cases_df["date"].unique().tolist(), reverse=True)
+            filter_date = s1.selectbox("Filter date (UTC)", date_options, key="flt_date")
+            sort_mode = s2.selectbox(
+                "Sort order",
+                ["Newest first", "Risk score (high to low)", "Risk score (low to high)"],
+                key="flt_sort",
+            )
+
+            filtered_cases = all_cases
+            if search_case_id.strip():
+                q_id = search_case_id.strip().lower()
+                filtered_cases = [c for c in filtered_cases if q_id in c["case_id"].lower()]
+            if search_sender.strip():
+                q_snd = search_sender.strip().lower()
+                filtered_cases = [c for c in filtered_cases if q_snd in c["sender"].lower()]
+            if filter_verdict != "All":
+                filtered_cases = [c for c in filtered_cases if c["verdict"] == filter_verdict]
+            if filter_priority != "All":
+                filtered_cases = [c for c in filtered_cases if c["priority"] == filter_priority]
+            if filter_date != "All dates":
+                filtered_cases = [
+                    c for c in filtered_cases if c["created_at"].startswith(filter_date)
+                ]
+
+            if sort_mode == "Risk score (high to low)":
+                filtered_cases = sorted(filtered_cases, key=lambda c: c["risk_score"], reverse=True)
+            elif sort_mode == "Risk score (low to high)":
+                filtered_cases = sorted(filtered_cases, key=lambda c: c["risk_score"])
+
+            if filtered_cases:
+                history_df = pd.DataFrame(filtered_cases)[
+                    [
+                        "case_id",
+                        "created_at",
+                        "analyst",
+                        "filename",
+                        "sender",
+                        "risk_score",
+                        "priority",
+                        "verdict",
+                    ]
+                ].rename(
+                    columns={
+                        "case_id": "Case ID",
+                        "created_at": "Created (UTC)",
+                        "analyst": "Analyst",
+                        "filename": "Email File",
+                        "sender": "Sender",
+                        "risk_score": "Score",
+                        "priority": "Priority",
+                        "verdict": "Verdict",
+                    }
+                )
+                st.dataframe(
+                    history_df,
+                    hide_index=True,
+                    alt="Filtered table of persisted phishing investigation cases",
+                )
+            else:
+                st.info("No cases match the current search and filter criteria.")
+
+        # Case Inspector & Analyst Verdict Review
+        case_options = [c["case_id"] for c in (filtered_cases or all_cases)]
         case_labels = {
             c["case_id"]: f"{c['case_id']} — {c['filename']} ({c['verdict']}, {c['risk_score']}/100)"
             for c in all_cases
         }
+        if st.session_state.selected_case_id not in case_options:
+            st.session_state.selected_case_id = case_options[0]
+
         selected_id = st.selectbox(
-            "Active investigation case",
+            "Inspect individual case",
             options=case_options,
             format_func=lambda cid: case_labels.get(cid, cid),
             key="selected_case_id",
@@ -213,15 +383,17 @@ if page == "Dashboard":
 
         if case_record:
             report = case_record["report"]
-            risk = report["risk_assessment"]
-            iocs = report["ioc_results"]
-            att_total = report.get("attachment_analysis", {}).get("total_attachments", 0)
+            risk = report.get("risk_assessment", {})
+            headers = report.get("header_analysis", {})
+            iocs = report.get("ioc_results", {})
+            att_info = report.get("attachment_analysis", {})
+            url_items = report.get("url_analysis", [])
 
             col1, col2, col3, col4 = st.columns(4)
             col1.metric("Risk score", f"{case_record['risk_score']}/100", border=True)
             col2.metric("Automated priority", case_record["priority"], border=True)
             col3.metric("URLs extracted", len(iocs.get("urls", [])), border=True)
-            col4.metric("Attachments", att_total, border=True)
+            col4.metric("Attachments", att_info.get("total_attachments", 0), border=True)
 
             st.progress(case_record["risk_score"] / 100)
             st.caption(
@@ -231,7 +403,14 @@ if page == "Dashboard":
             )
 
             left_col, right_col = st.columns([3, 2])
-            with left_col.card("Automated findings", icon=":material/fact_check:"):
+            with left_col.card("Automated findings & headers", icon=":material/fact_check:"):
+                auth = headers.get("authentication", {})
+                st.caption(
+                    f"From: `{headers.get('sender', 'N/A')}` | Return-Path domain: `{headers.get('return_path_domain', 'N/A')}`"
+                )
+                st.caption(
+                    f"SPF: `{auth.get('spf') or ['none']}` | DKIM: `{auth.get('dkim') or ['none']}` | DMARC: `{auth.get('dmarc') or ['none']}`"
+                )
                 reasons = risk.get("reasons", [])
                 if reasons:
                     for reason in reasons:
@@ -291,35 +470,69 @@ if page == "Dashboard":
                         logger.exception("Failed updating verdict for case_id=%s", selected_id)
                         st.error(f"Could not save verdict: {exc}", title="Database error")
 
-        with st.card("Persisted investigation history", icon=":material/history:"):
-            history_df = pd.DataFrame(all_cases)[
-                [
-                    "case_id",
-                    "created_at",
-                    "analyst",
-                    "filename",
-                    "risk_score",
-                    "priority",
-                    "verdict",
-                    "external_intel_enabled",
-                ]
-            ].rename(
-                columns={
-                    "case_id": "Case ID",
-                    "created_at": "Created (UTC)",
-                    "analyst": "Analyst",
-                    "filename": "Email File",
-                    "risk_score": "Score",
-                    "priority": "Priority",
-                    "verdict": "Verdict",
-                    "external_intel_enabled": "External Intel",
-                }
-            )
-            st.dataframe(
-                history_df,
-                hide_index=True,
-                alt="Table of persisted phishing investigation cases stored in SQLite",
-            )
+            # Defanged URLs, Static Attachments, and Cross-Case Correlation
+            if url_items:
+                with st.card("URL analysis (defanged)", icon=":material/link:"):
+                    url_rows = [
+                        {
+                            "Defanged URL": item.get("static_analysis", {}).get("defanged_url", ""),
+                            "Domain": item.get("static_analysis", {}).get("registered_domain", ""),
+                            "Findings": ", ".join(item.get("static_analysis", {}).get("findings", []))
+                            or "None",
+                            "VT Status": item.get("virustotal", {}).get("status", "not_requested"),
+                            "URLScan Status": item.get("urlscan", {}).get("status", "not_requested"),
+                        }
+                        for item in url_items
+                    ]
+                    st.dataframe(
+                        pd.DataFrame(url_rows),
+                        hide_index=True,
+                        alt="Defanged URL analysis and threat intelligence status for this case",
+                    )
+
+            if att_info.get("attachments"):
+                with st.card("Attachment static analysis", icon=":material/attach_file:"):
+                    att_rows = [
+                        {
+                            "Filename": att.get("filename", ""),
+                            "Detected Type": att.get("actual_file_type", ""),
+                            "Size (bytes)": att.get("size_bytes", 0),
+                            "SHA-256": att.get("sha256", ""),
+                            "Findings": ", ".join(att.get("findings", [])) or "None",
+                            "VT Status": att.get("virustotal", {}).get("status", "not_requested"),
+                        }
+                        for att in att_info["attachments"]
+                    ]
+                    st.dataframe(
+                        pd.DataFrame(att_rows),
+                        hide_index=True,
+                        alt="Static attachment metadata, SHA-256 hashes, and VirusTotal status",
+                    )
+
+            case_corr = cached_correlate_iocs(case_id=selected_id)
+            with st.card("Cross-case IOC correlation", icon=":material/hub:"):
+                if case_corr:
+                    corr_df = pd.DataFrame(case_corr)[
+                        ["ioc_type", "ioc_value", "case_count", "related_case_ids", "reputation"]
+                    ].rename(
+                        columns={
+                            "ioc_type": "IOC Type",
+                            "ioc_value": "IOC Value",
+                            "case_count": "Shared Cases",
+                            "related_case_ids": "Related Case IDs",
+                            "reputation": "Reputation",
+                        }
+                    )
+                    st.dataframe(
+                        corr_df,
+                        hide_index=True,
+                        alt="Indicators shared across multiple investigated cases",
+                    )
+                    st.caption(
+                        "Note: Shared indicators across emails are supporting correlation evidence, not definitive attribution."
+                    )
+                else:
+                    st.caption("No IOCs in this case appear in other persisted cases yet.")
 
 
 # -----------------------------
@@ -327,18 +540,23 @@ if page == "Dashboard":
 # -----------------------------
 elif page == "Email Investigation":
     st.header("Email investigation", anchor=False)
+    st.caption(
+        "Workflow: Upload .eml -> Validate -> Analyze headers, URLs & attachments -> Extract IOCs -> Optional Threat Intel -> Risk score -> Save to SQLite."
+    )
 
     uploaded_file = st.file_uploader(
         "Upload a suspicious email (.eml, max 10 MB)",
         type=["eml"],
         key="eml_uploader",
+        help="Emails are parsed in temporary isolated storage and never executed.",
     )
 
     with st.container(border=True):
         use_apis = st.checkbox(
-            "Enable external threat intelligence lookups (VirusTotal / URLScan.io)",
+            "Enable passive external threat intelligence lookups (VirusTotal / URLScan.io)",
             value=False,
             key="enable_external_apis",
+            help="Queries existing VirusTotal reports (hash/URL/domain) and historical URLScan records. Never uploads files.",
         )
         confirm_disclosure = True
         if use_apis:
@@ -395,9 +613,10 @@ elif page == "Email Investigation":
                 current_analyst,
             )
             st.session_state.selected_case_id = case_id
+            st.session_state["last_investigation_report"] = report
             st.cache_data.clear()
             st.success(
-                f"Investigation saved under {case_id}. Switch to Dashboard to review and assign a verdict."
+                f"Investigation saved under {case_id}. Review findings below or on the Dashboard."
             )
         except ValueError as val_err:
             logger.warning("Upload validation rejected file=%s reason=%s", uploaded_file.name, val_err)
@@ -409,12 +628,39 @@ elif page == "Email Investigation":
                 title="Investigation failed",
             )
 
+    last_report = st.session_state.get("last_investigation_report")
+    if last_report:
+        extracted_urls = last_report.get("ioc_results", {}).get("urls", [])
+        if extracted_urls:
+            with st.card("Optional URLScan.io private submission (explicit per-URL approval)", icon=":material/travel_explore:"):
+                chosen_url = st.selectbox(
+                    "Select a single URL to submit to URLScan.io (private scan)",
+                    options=extracted_urls,
+                    key="urlscan_submit_target",
+                )
+                confirm_url_sub = st.checkbox(
+                    "I explicitly approve submitting this specific URL to URLScan.io",
+                    value=False,
+                    key="confirm_single_urlscan_submit",
+                )
+                if st.button(
+                    "Submit selected URL",
+                    disabled=not confirm_url_sub,
+                    icon=":material/send:",
+                    key="submit_single_urlscan_btn",
+                ):
+                    sub_res = submit_urlscan(chosen_url, confirm_submit=True)
+                    if sub_res.get("status") == "submitted":
+                        st.success(f"Submitted private scan. Result URL: {sub_res.get('result_url')}")
+                    else:
+                        st.warning(f"URLScan status: {sub_res.get('status')} — {sub_res.get('message') or sub_res.get('reason')}")
+
 
 # -----------------------------
 # IOC TRACKER PAGE
 # -----------------------------
 elif page == "IOC Tracker":
-    st.header("IOC tracker", anchor=False)
+    st.header("IOC tracker & correlation", anchor=False)
 
     if not all_cases:
         st.info("Run an email investigation first to populate persisted IOCs.")
@@ -428,38 +674,83 @@ elif page == "IOC Tracker":
             "email_addresses",
             "sha256_hashes",
         ]
-        f1, f2 = st.columns(2)
-        case_filter = f1.selectbox("Filter by case ID", case_filter_opts, key="ioc_case_filter")
-        type_filter = f2.selectbox("Filter by IOC type", type_filter_opts, key="ioc_type_filter")
+        rep_filter_opts = ["All reputations", "malicious", "suspicious", "clean", "unknown"]
 
-        ioc_rows = cached_list_iocs(case_filter, type_filter)
+        f1, f2, f3, f4 = st.columns(4)
+        case_filter = f1.selectbox("Case ID", case_filter_opts, key="ioc_case_filter")
+        type_filter = f2.selectbox("IOC type", type_filter_opts, key="ioc_type_filter")
+        rep_filter = f3.selectbox("Reputation", rep_filter_opts, key="ioc_rep_filter")
+        search_ioc = f4.text_input("Search IOC", key="ioc_search_input", placeholder="domain, URL, hash...")
+
+        ioc_rows = cached_list_iocs(case_filter, type_filter, rep_filter, search_ioc)
         if not ioc_rows:
             st.info("No IOCs match the current filters.")
         else:
-            df = pd.DataFrame(ioc_rows).rename(
+            df = pd.DataFrame(ioc_rows)[
+                [
+                    "case_id",
+                    "filename",
+                    "ioc_type",
+                    "ioc_value",
+                    "source",
+                    "reputation",
+                    "provider",
+                    "detection_info",
+                    "related_case_count",
+                    "investigated_at",
+                ]
+            ].rename(
                 columns={
                     "case_id": "Case ID",
                     "filename": "Email File",
-                    "verdict": "Case Verdict",
                     "ioc_type": "IOC Type",
                     "ioc_value": "IOC Value",
+                    "source": "Source",
+                    "reputation": "Reputation",
+                    "provider": "Provider",
+                    "detection_info": "Detection Info",
+                    "related_case_count": "Related Cases",
+                    "investigated_at": "Investigated (UTC)",
                 }
             )
             st.dataframe(
                 df,
                 hide_index=True,
-                alt="Persisted Indicators of Compromise extracted across investigated emails",
+                alt="Persisted Indicators of Compromise with enrichment, provider, and case counts",
             )
 
             safe_df = df.map(sanitize_csv_cell)
             csv_data = safe_df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                "Download IOC CSV",
+                "Download sanitized IOC CSV",
                 data=csv_data,
                 file_name="vphishing_iocs.csv",
                 mime="text/csv",
                 icon=":material/download:",
             )
+
+        correlations = cached_correlate_iocs()
+        with st.card("Cross-case IOC correlations (repeated indicators)", icon=":material/hub:"):
+            if correlations:
+                corr_df = pd.DataFrame(correlations)[
+                    ["ioc_type", "ioc_value", "case_count", "related_case_ids", "reputation", "correlation_note"]
+                ].rename(
+                    columns={
+                        "ioc_type": "IOC Type",
+                        "ioc_value": "IOC Value",
+                        "case_count": "Case Count",
+                        "related_case_ids": "Related Case IDs",
+                        "reputation": "Reputation",
+                        "correlation_note": "Analyst Guidance",
+                    }
+                )
+                st.dataframe(
+                    corr_df,
+                    hide_index=True,
+                    alt="Indicators shared across two or more distinct phishing cases",
+                )
+            else:
+                st.caption("No repeated IOCs observed across multiple cases yet.")
 
 
 # -----------------------------
@@ -479,23 +770,37 @@ elif page == "Reports":
         )
         case_record = cached_get_case(selected_id)
         if case_record:
+            structured = build_structured_report(case_record)
             st.write(
                 f"**Case ID:** `{case_record['case_id']}` | "
-                f"**File:** `{case_record['filename']}` | "
-                f"**Verdict:** `{case_record['verdict']}`"
+                f"**Sender:** `{structured['email_sender']}` | "
+                f"**Verdict:** `{structured['analyst_verdict']}` | "
+                f"**Score:** `{structured['risk_score']}/100 ({structured['priority']})`"
             )
-            json_data = json.dumps(case_record["report"], indent=4)
-            st.download_button(
-                "Download full JSON report",
-                data=json_data,
-                file_name=f"{case_record['case_id']}_report.json",
+
+            dl1, dl2 = st.columns(2)
+            dl1.download_button(
+                "Download structured SOC report (JSON)",
+                data=json.dumps(structured, indent=4),
+                file_name=f"{case_record['case_id']}_soc_report.json",
                 mime="application/json",
                 icon=":material/download:",
+                width="stretch",
             )
-            st.success("Report is ready for export.")
+            dl2.download_button(
+                "Download raw triage payload (JSON)",
+                data=json.dumps(case_record["report"], indent=4),
+                file_name=f"{case_record['case_id']}_raw_report.json",
+                mime="application/json",
+                icon=":material/download:",
+                width="stretch",
+            )
+
+            with st.expander("Preview structured SOC report"):
+                st.json(structured)
 
 # -----------------------------
 # FOOTER
 # -----------------------------
 st.divider()
-st.caption("VPhishing | Defensive SOC Email Triage Platform")
+st.caption("VPhishing | Defensive SOC Email Triage & Threat Intelligence Platform")

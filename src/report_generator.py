@@ -11,7 +11,7 @@ from typing import Any
 
 from src.attachment_analyzer import analyze_attachments
 from src.classifier import classify_email
-from src.database import sanitize_csv_cell
+from src.case_store import sanitize_csv_cell
 from src.email_parser import parse_email_file
 from src.header_analyzer import analyze_headers
 from src.ioc_extractor import extract_iocs

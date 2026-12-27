@@ -186,6 +186,14 @@ def save_json(iocs, output_path):
     print(f"[+] JSON report saved: {output}")
 
 
+def sanitize_csv_cell(value):
+    """Neutralize spreadsheet formula injection (CWE-1236) in CSV cells."""
+    text = str(value if value is not None else "")
+    if text.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
 def save_csv(iocs, output_path):
     """Save IOC data as CSV."""
 
@@ -205,7 +213,7 @@ def save_csv(iocs, output_path):
         for ioc_type, values in iocs.items():
 
             for value in values:
-                writer.writerow([ioc_type, value])
+                writer.writerow([sanitize_csv_cell(ioc_type), sanitize_csv_cell(value)])
 
     print(f"[+] CSV report saved: {output}")
 

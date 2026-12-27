@@ -1,78 +1,97 @@
-# VPhishing — Phishing Email Analysis & Threat Intelligence Platform
+# VPhishing — Phishing Email Analysis and Investigation Platform
 
-**VPhishing** is a modular, defensive Blue Team / SOC email triage platform built in Python and Flask. It safely parses suspicious `.eml` files, inspects email headers and authentication alignment (`SPF`, `DKIM`, `DMARC`), analyzes URLs and attachments statically without execution, extracts and tracks Indicators of Compromise (IOCs), integrates optionally with VirusTotal API v3 and URLScan.io, and generates explainable investigation reports.
+VPhishing is a Python-based phishing email investigation platform featuring email header analysis, URL and attachment inspection, threat intelligence enrichment, IOC correlation, automated risk scoring, and a Streamlit SOC dashboard.
+
+**Recommended GitHub Topics:** `cybersecurity`, `phishing-analysis`, `soc`, `threat-intelligence`, `python`, `streamlit`, `incident-response`, `email-security`, `digital-forensics`, `ioc-analysis`
 
 ---
 
-## Project Objectives
+## Table of Contents
 
-- Automate initial Level-1 / Level-2 SOC phishing email triage safely on a local workstation.
-- Provide **evidence-based, explainable classifications** (`Benign`, `Suspicious`, `Malicious`, `Inconclusive`) instead of opaque black-box labels.
-- Separate **confirmed external threat intelligence** from **heuristic indicators** and avoid penalizing missing headers as automatic malicious proof.
-- Enforce defensive handling: never execute attachments, never auto-fetch suspicious URLs, and never leak secrets or private email data to third-party APIs without explicit analyst approval.
+- [Project Introduction](#project-introduction)
+- [Features](#features)
+- [Architecture](#architecture)
+- [Installation (Windows)](#installation-windows)
+- [Usage Guide](#usage-guide)
+- [Testing](#testing)
+- [Security Precautions](#security-precautions)
+- [Documentation Index](#documentation-index)
+
+---
+
+## Project Introduction
+
+- **Project Name:** VPhishing
+- **Short Description:** A defensive Blue Team / SOC email triage workbench built in Python and Streamlit for safely analyzing suspicious `.eml` files, correlating Indicators of Compromise (IOCs), and managing investigation cases.
+- **Problem Statement:** Entry-level SOC analysts frequently receive raw `.eml` phishing reports and must safely extract headers, inspect URLs and attachments, look up reputation intelligence, and document verdicts without accidentally executing payloads or leaking private email indicators to external services.
+- **Project Objectives:**
+  - Automate static `.eml` inspection (headers, URLs, attachments, SHA-256 hashes, IOCs) in a safe, repeatable workflow.
+  - Keep external threat intelligence lookups strictly opt-in with explicit disclosure warnings.
+  - Provide persistent SQLite case management, cross-case IOC correlation, analyst verdict tracking, and exportable reports.
+- **Technologies Used:** Python 3, Streamlit (ECharts visual analytics), Pandas, SQLite (`sqlite3`), `email.parser`, `tldextract` (offline public suffix extraction), `requests`, `python-dotenv`, and `unittest`.
 
 ---
 
 ## Features
 
-- **`.eml` Email Parser (`src/email_parser.py`):** Extracts sender, recipients, CC, subject, date, `Message-ID`, multi-value headers, plain-text and HTML bodies, anchor links, URLs, and attachment metadata/hashes.
-- **Header & Authentication Analyzer (`src/header_analyzer.py`):** Evaluates `SPF`, `DKIM`, and `DMARC` results, detects `Reply-To` / `Return-Path` mismatches, display-name spoofing, SMTP relay IPs, and supports opt-in live DNS lookups (`MX`, `SPF`, `DMARC`).
-- **Static URL Analyzer (`src/url_analyzer.py`):** Detects IP-based URLs, URL shorteners, high-abuse TLDs, punycode (`xn--`), lookalike/homoglyph brand domains, `@` userinfo obfuscation, anchor text mismatches, and automatically **defangs** URLs (`hxxps://example[.]com`).
-- **Static Attachment Analyzer (`src/attachment_analyzer.py`):** Inspects attachments in memory only—computes SHA-256 hashes, verifies MIME/magic-byte consistency (`MZ`, `%PDF-`, `PK`, `OLE2`), detects double extensions (e.g., `invoice.pdf.exe`), macro archives (`vbaProject.bin`), and HTML smuggling markers.
-- **Threat Intelligence Client (`src/threat_intel.py`):** Integrates VirusTotal v3 (hash, URL, domain) and URLScan.io (search + explicit opt-in private submission) with timeouts, rate-limit handling, and offline-safe operation without fabricating data.
-- **IOC Extractor & Persistence (`src/ioc_extractor.py`, `src/database.py`):** Extracts and deduplicates `ip`, `domain`, `url`, `email`, and `sha256` indicators into SQLite (`data/vphishing.db`) and `data/ioc_tracker.csv`.
-- **Explainable Classifier (`src/classifier.py`):** Rule-based transparent scoring with score breakdowns and explicit support for `Inconclusive` verdicts.
-- **Report Generator (`src/report_generator.py`):** Exports `JSON`, `CSV`, and HTML-escaped standalone investigation reports.
-- **SOC Web Dashboard (`app.py`):** Dark-theme Bootstrap 5 + Chart.js dashboard for uploading `.eml` files, reviewing verdicts, browsing investigation history, filtering IOCs, and exporting reports.
+- **Email Header Analysis:** Extracts `From`, `Return-Path`, `Message-ID`, `Received` hop headers, and `Authentication-Results` (`SPF`, `DKIM`, `DMARC`), flagging sender/Return-Path domain mismatches and missing headers.
+- **Sender & Domain Investigation:** Validates domain syntax and optionally queries VirusTotal v3 domain reputation when enabled by the analyst.
+- **URL Analysis:** Extracts HTTP/HTTPS URLs, defangs URLs (`hxxps://example[.]com`) for safe display, performs static checks (IP-based URLs, non-HTTPS, embedded credentials, punycode `xn--`, suspicious keywords, excessive length, registered domain extraction), and integrates passive VirusTotal URL lookups.
+- **Attachment Analysis:** Processes attachments purely in memory, verifies file magic bytes against extensions (`PDF`, `EXE/DLL`, `ZIP`, `RAR`, `PNG`, `JPEG`, `ELF`, `GIF`, `GZIP`), detects double extensions, calculates `SHA-256` hashes, and queries VirusTotal by hash only (never uploading attachments).
+- **VirusTotal & URLScan Integration:** Optional external lookups with timeout, HTTP `429` rate-limit, `401/403` auth, `404` missing-report, and malformed-JSON handling. URLScan active submissions default to `private` visibility and require explicit per-URL analyst confirmation.
+- **IOC Extraction, Enrichment & Correlation:** Extracts URLs, domains, IPv4 addresses, email addresses, and SHA-256 hashes; enriches each indicator with source, reputation, provider, and detection metadata; and correlates shared indicators across multiple cases in SQLite.
+- **Automated Risk Scoring:** Transparent rule-based scoring (`0–100`) with severity tiers (`LOW`, `MEDIUM`, `HIGH`, `CRITICAL`) and explicit reasoning.
+- **SQLite Case Management & Analyst Verdicts:** Persists cases under unique `CASE-YYYYMMDD-XXXXXXXX` IDs in `data/vphishing_cases.db`, supporting analyst verdict updates (`Pending analyst review`, `Benign`, `Suspicious`, `Malicious`, `Inconclusive`) and triage notes.
+- **SOC Dashboard & Reports:** Interactive Streamlit dashboard with KPI metrics, 5 analytics charts, case search/filtering/sorting, IOC filtering, CSV-formula-safe (`CWE-1236`) exports, and structured JSON investigation reports.
+- **Security Controls:** 10 MB upload limit, `.eml` / MIME / RFC 5322 validation, path-traversal rejection, ephemeral `tempfile` handling, rotating audit logging (`logs/vphishing.log`) without secrets or raw email bodies, and optional OIDC authentication (`st.login()`).
 
 ---
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    A[Analyst Uploads .eml / CLI Input] --> B[Email Parser]
-    B --> C[Header Analyzer]
-    B --> D[URL Analyzer]
-    B --> E[Static Attachment Analyzer]
-    C --> F{Analyst Approves External Intel?}
-    D --> F
-    E --> F
-    F -- Yes & Keys Set --> G[VirusTotal v3 & URLScan.io]
-    F -- No / Offline Mode --> H[Offline Static Mode]
-    G --> I[Explainable Classifier]
-    H --> I
-    C --> J[IOC Extractor]
-    D --> J
-    E --> J
-    G --> J
-    I --> K[Report Generator: JSON / CSV / HTML]
-    J --> L[(SQLite & ioc_tracker.csv)]
-    K --> L
-    L --> M[Flask SOC Dashboard]
+flowchart LR
+    A[Email Upload .eml] --> B[Validation]
+    B --> C[Header Analysis]
+    C --> D[URL Analysis]
+    D --> E[Attachment Analysis]
+    E --> F[IOC Extraction]
+    F --> G[Threat Intelligence]
+    G --> H[Risk Scoring]
+    H --> I[Case Storage SQLite]
+    I --> J[SOC Dashboard]
+    J --> K[Report Generation]
 ```
 
+### Main Python Modules
+
+| Module | Responsibility |
+|---|---|
+| `app.py` | Streamlit SOC dashboard, OIDC/local access control, KPIs, ECharts analytics, case filters, IOC tracker, and report downloads |
+| `main.py` | CLI entry point (`python main.py analyze <eml>`) saving triage cases to SQLite and optional JSON reports |
+| `src/case_store.py` | Upload validation, IOC format validators, SQLite persistence (`cases`, `case_iocs`), cross-case IOC correlation, structured report builder, CSV formula sanitization, and rotating logger |
+| `src/email_triage.py` | End-to-end fault-isolated triage orchestrator, IOC enrichment builder, and rule-based `calculate_risk` engine |
+| `src/header_analyzer.py` | Header extraction, `SPF`/`DKIM`/`DMARC` parsing, and `From` vs. `Return-Path` domain mismatch detection |
+| `src/url_analyzer.py` | Static URL inspection, offline `tldextract`, `defang_url`, VirusTotal URL/domain checks, and URLScan search/explicit private submission |
+| `src/attachment_analyzer.py` | In-memory attachment magic-byte verification, double-extension detection, `SHA-256` hashing, and VirusTotal hash lookup |
+| `src/ioc_extractor.py` | Regex-based extraction of URLs, domains, IPv4s, emails, and SHA-256 hashes with sanitized CSV/JSON export |
+
+*(Additional reference utilities such as `src/email_parser.py` and `src/report_generator.py` remain preserved in `src/`.)*
+
 ---
 
-## Technology Stack
+## Installation (Windows)
 
-- **Backend:** Python 3, Flask, SQLite (`sqlite3`), `email` (`email.parser`, `email.policy`), `requests`, `python-dotenv`, `beautifulsoup4`, `tldextract`, `dnspython`
-- **Frontend:** HTML5, CSS3, Bootstrap 5, JavaScript, Chart.js
-- **Testing:** `pytest` (unit + mocked API + Flask integration tests)
-
----
-
-## Windows Setup Instructions (PowerShell)
-
-1. **Clone or open the repository:**
+1. **Clone the repository and enter the project folder:**
    ```powershell
-   cd C:\Users\Lenovo\Desktop\VPhishing
+   git clone <YOUR_GITHUB_REPOSITORY_URL>
+   cd VPhishing
    ```
 
 2. **Create and activate a virtual environment:**
    ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\Activate.ps1
+   python -m venv venv
+   .\venv\Scripts\Activate.ps1
    ```
    *(If PowerShell blocks script execution, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.)*
 
@@ -81,86 +100,74 @@ flowchart TD
    pip install -r requirements.txt
    ```
 
-4. **Configure environment variables (optional for offline mode):**
+4. **Configure API keys safely (optional for offline mode):**
    ```powershell
    Copy-Item .env.example .env
    ```
-   Edit `.env` with your keys:
-   ```env
-   VT_API_KEY=your_virustotal_api_key
-   URLSCAN_API_KEY=your_urlscan_api_key
-   SECRET_KEY=replace_with_a_random_secret
+   Open `.env` and add your keys (`VT_API_KEY`, `URLSCAN_API_KEY`). Both keys are optional—VPhishing runs full static triage offline when keys are omitted. Never commit `.env` or `.streamlit/secrets.toml` to Git.
+
+5. **Run the automated test suite:**
+   ```powershell
+   python -m unittest discover -s tests -v
    ```
-   > **Security Note:** `.env` is listed in `.gitignore`. Never commit API keys or real phishing samples.
+
+6. **Launch the Streamlit SOC dashboard:**
+   ```powershell
+   streamlit run app.py
+   ```
+   Open `http://127.0.0.1:8501` in your browser.
 
 ---
 
-## Running the Application
+## Usage Guide
 
-### 1. Start the Flask SOC Web Dashboard
-```powershell
-python app.py
-```
-Open `http://127.0.0.1:5000` in your browser.
-
-### 2. Run CLI Analysis on an `.eml` File
-```powershell
-python main.py analyze samples\phishing\test_email.eml --export all
-```
-Optional flags:
-- `--external-intel` — Explicitly permit passive VirusTotal / URLScan.io lookups using `.env` keys.
-- `--submit-urlscan` — Explicitly permit private URLScan.io scan submission if no existing scan exists.
-- `--dns-lookup` — Perform live DNS checks for sender `MX`, `SPF`, and `DMARC` TXT records.
+1. **Upload a phishing email sample:** Open **Email Investigation** and select a `.eml` file (up to 10 MB).
+2. **Choose offline or external lookup mode:** Keep external threat intelligence unchecked for strict offline privacy, or check and confirm the disclosure notice to enable VirusTotal / URLScan queries.
+3. **Review email headers:** Inspect `From`, `Return-Path`, `Received` hops, and `SPF`/`DKIM`/`DMARC` results on the **Dashboard**.
+4. **Investigate suspicious URLs:** Review defanged URLs (`hxxps://...`), static flags (IP host, punycode, sensitive keywords), and optional VT/URLScan status.
+5. **Examine attachments safely:** Check detected magic-byte type vs. file extension, double extensions, file size, and `SHA-256` hash.
+6. **Review extracted IOCs:** Open **IOC Tracker** to filter by Case ID, IOC type, reputation, or keyword, and inspect cross-case IOC correlations.
+7. **Check threat intelligence results:** Review VirusTotal detection counts (`malicious`, `suspicious`, `harmless`, `undetected`) and historical URLScan hits as supporting evidence.
+8. **Review the risk score:** Examine the `0–100` score, automated priority (`LOW`–`CRITICAL`), and itemized reasons.
+9. **Assign an analyst verdict & save:** In **Analyst verdict review**, choose `Benign`, `Suspicious`, `Malicious`, `Inconclusive`, or `Pending analyst review`, add triage notes, and click **Save analyst verdict** to persist to SQLite.
+10. **Export the report:** Open **Reports** to download the structured SOC JSON report or export sanitized IOC CSVs from **IOC Tracker**.
 
 ---
 
 ## Testing
 
-All tests use synthetic `.eml` data and mocked API responses (zero live network requests):
-
-```powershell
-pytest -v
-```
-
----
-
-## Sample Investigation (`samples/phishing/test_email.eml`)
-
-Analyzing the included synthetic sample `samples/phishing/test_email.eml` in offline mode:
-- **Metadata:** `From: security@example.com` → `To: analyst@example.com`, Subject: `Urgent Account Verification`
-- **Authentication:** `SPF=missing`, `DKIM=missing`, `DMARC=missing`
-- **URLs Extracted:** `hxxps://example[.]com/verify` (flagged for credential-lure keyword `verify`)
-- **Attachments:** None
-- **Verdict:** `Inconclusive` (missing authentication headers + weak lure/keyword indicators without external confirmation—demonstrating that VPhishing does not falsely label ambiguous samples as `Malicious`).
+- **Framework:** Python built-in `unittest` (`unittest.TestCase`, `unittest.mock`, `tempfile`, plus Streamlit `AppTest`).
+- **Directory:** `tests/` (`test_case_store.py`, `test_url_analyzer.py`, `test_header_analyzer.py`, `test_attachment_analyzer.py`, `test_classifier.py`, `test_email_parser.py`, `test_streamlit_app.py`).
+- **Execution Command:**
+  ```powershell
+  python -m unittest discover -s tests -v
+  ```
+- **Categories Covered:** Header/auth parsing, URL extraction/defanging/inspection, attachment magic-signature & SHA-256 checks, IOC extraction & CSV formula neutralization, automated risk scoring, SQLite case persistence & cross-case correlation, input validation, mocked VirusTotal/URLScan error & rate-limit handling, and Streamlit `AppTest` navigation/upload/verdict flows.
+- **Verified Results:** All **43 tests** pass cleanly using isolated temporary SQLite databases and mocked APIs without modifying `data/vphishing_cases.db`.
 
 ---
 
-## Screenshots
+## Security Precautions
 
-- **SOC Dashboard (`/dashboard`):** Displays KPI cards (Total, Malicious, Suspicious, Benign, Inconclusive), Chart.js threat distribution chart, drag-and-drop `.eml` uploader, IOC counts, and recent investigations.
-- **Email Analysis & Report View (`/analyze`, `/report/<id>`):** Displays header authentication badges, defanged URL table, static attachment SHA-256 inspection, escaped body preview, extracted IOCs, and JSON/CSV/HTML export buttons.
-
-*(Run `python app.py` and visit `http://127.0.0.1:5000/dashboard` to view the live interface.)*
-
----
-
-## Limitations
-
-- **Static Analysis Only:** Does not detonate attachments or execute macros/scripts. See [sandbox/README.md](sandbox/README.md) for VirtualBox dynamic analysis isolation procedures.
-- **Passive Header Reliance:** Relies on `Authentication-Results` / `Received-SPF` headers present in the `.eml` unless `--dns-lookup` is enabled.
-- **URL Redirects:** Does not automatically follow HTTP redirects to protect the analyst workstation from drive-by payloads or tracking beacons.
+- **Never execute attachments directly:** Malware payloads (`.exe`, macro documents, HTML smuggling) must never be run on your analyst host. VPhishing hashes and inspects bytes purely in memory.
+- **External APIs disclose indicators:** Querying URLs, domains, or hashes against VirusTotal or URLScan shares those indicators with third-party platforms—never enable external lookups on confidential emails without authorization.
+- **Value of offline analysis:** Most initial triage signals (SPF/DKIM/DMARC failures, Return-Path mismatches, punycode/IP URLs, executable magic bytes) are detectable locally with zero external network exposure.
+- **Risk scores are not proof:** Automated scores (`0–100`) and single threat-intel hits are supporting indicators only; final verdicts require human SOC analyst verification.
+- **Dynamic analysis requires isolation:** Only detonate suspicious artifacts inside a network-isolated VM with snapshots (see [sandbox/README.md](sandbox/README.md)).
 
 ---
 
-## Future Improvements
+## Documentation Index
 
-- DKIM cryptographic signature verification against live selector TXT records.
-- YARA rule scanning for static attachment payloads in memory.
-- Multi-analyst authentication and role-based access control for shared SOC deployments.
-- STIX/TAXII export format for SIEM / SOAR ingestion.
-
----
-
-## Disclaimer
-
-VPhishing is intended strictly for **defensive cybersecurity education, authorized SOC triage, and phishing investigation**. Do not use this tool against systems or emails you are not authorized to analyze, and always handle suspected malware inside an isolated sandbox environment.
+- [Architecture Documentation](docs/ARCHITECTURE.md)
+- [SOC Triage Guide](docs/SOC_TRIAGE_GUIDE.md)
+- [Technical Documentation](docs/TECHNICAL_DOCUMENTATION.md)
+- [Deployment Guide](docs/DEPLOYMENT.md)
+- [Production Readiness Checklist](docs/PRODUCTION_CHECKLIST.md)
+- [Security Architecture & Checklist](SECURITY.md)
+- [Sandbox VirtualBox Guide](sandbox/README.md)
+- [Sample Synthetic Reports](docs/sample_reports/)
+- [Reusable SOC Templates](docs/templates/)
+- [Screenshots Guide](docs/screenshots/README.md)
+- [Demo Script](docs/DEMO_SCRIPT.md)
+- [Portfolio & Interview Prep](docs/PORTFOLIO_DESCRIPTION.md)

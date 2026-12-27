@@ -1,32 +1,35 @@
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+.pytest_cache/
 
 # Virtual environment
 venv/
 .venv/
 
-# Environment variables and API keys
+# Environment variables and secrets
 .env
 .env.*
-
 !.env.example
+.streamlit/secrets.toml
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+database/
+data/*.db
 
 # Generated reports
 reports/*
 !reports/.gitkeep
 
-# Temporary files
+# Temporary files and logs
 *.tmp
 *.log
+logs/
+uploads/
 
 # Local investigation samples
 samples/
-
-# Runtime uploads and local SQLite database
-uploads/
-data/*.db
-
-# Streamlit secrets and application logs
-.streamlit/secrets.toml
-logs/
