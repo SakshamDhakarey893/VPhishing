@@ -1,12 +1,16 @@
-# Render Blueprint for VPhishing SOC Platform (Free-Tier Demonstration)
+# Render Blueprint for VPhishing Multi-Tenant SOC Platform (Free Demonstration Tier)
+# Service URL: https://vphishing-soc.onrender.com
+# OAuth2 Callback URI: https://vphishing-soc.onrender.com/oauth2callback
 # IMPORTANT:
-# 1. VPhishing enforces mandatory OIDC authentication when VPHISHING_ENV=production or RENDER=true.
-# 2. Before exposing this service, add a Render Secret File at ".streamlit/secrets.toml"
-#    (copied from .streamlit/secrets.toml.example with real OIDC client_id, client_secret,
-#    cookie_secret, and redirect_uri = "https://<your-service>.onrender.com/oauth2callback").
-# 3. Without valid OIDC configuration, the dashboard fails closed and blocks all access.
-# 4. Render Free has NO persistent disk and sleeps after inactivity; any SQLite database
-#    data saved during a session is temporary and will be lost on sleep, restart, or redeploy.
+# 1. Production mode (VPHISHING_ENV=production or RENDER=true) FAILS CLOSED until BOTH:
+#    - Auth0 OIDC [auth] secrets are mounted via Render Secret File named "secrets.toml"
+#      (Render places it at /etc/secrets/secrets.toml and root secrets.toml, read via .streamlit/config.toml)
+#    - PostgreSQL DATABASE_URL is configured and migrated explicitly via:
+#      python -m src.migrations migrate
+# 2. No paid compute plan or paid persistent disk is provisioned in this Blueprint.
+# 3. Free-tier Render Web Services sleep after inactivity, and free external/Render
+#    PostgreSQL tiers have storage/expiration limits (never treat free DBs as permanent backups).
+# 4. Never configure default administrators or hardcoded secrets in render.yaml.
 
 services:
   - type: web
@@ -21,10 +25,8 @@ services:
         value: 3.13.7
       - key: VPHISHING_ENV
         value: production
-      - key: VPHISHING_DB_PATH
-        value: /tmp/vphishing/vphishing_cases.db
-      - key: VPHISHING_LOG_PATH
-        value: /tmp/vphishing/vphishing.log
+      - key: DATABASE_URL
+        sync: false
       - key: VT_API_KEY
         sync: false
       - key: URLSCAN_API_KEY

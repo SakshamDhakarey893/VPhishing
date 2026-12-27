@@ -7,14 +7,16 @@ from pathlib import Path
 
 try:
     from src.attachment_analyzer import analyze_attachments
+    from src.case_store import _authorize_backend_operation, authorize_external_intel_request
     from src.header_analyzer import analyze_headers
     from src.ioc_extractor import extract_iocs
-    from src.url_analyzer import analyze_url, check_virustotal_domain
+    from src.url_analyzer import analyze_url, check_virustotal_domain, submit_urlscan
 except ImportError:
     from attachment_analyzer import analyze_attachments
+    from case_store import _authorize_backend_operation, authorize_external_intel_request
     from header_analyzer import analyze_headers
     from ioc_extractor import extract_iocs
-    from url_analyzer import analyze_url, check_virustotal_domain
+    from url_analyzer import analyze_url, check_virustotal_domain, submit_urlscan
 
 
 def _classify_vt_reputation(vt_result):
@@ -226,10 +228,17 @@ def calculate_risk(headers, urls, attachments, domain_intel=None):
     }
 
 
-def run_triage(email_file, use_apis=False):
-    """Run all VPhishing analysis modules with per-module fault isolation."""
+def run_triage(email_file, use_apis=False, allow_external_intel=True):
+    """Run all VPhishing analysis modules with per-module fault isolation and org intel policy."""
     print("[+] Starting VPhishing email triage...")
     warnings = []
+
+    effective_use_apis = bool(use_apis and allow_external_intel)
+    if use_apis and not allow_external_intel:
+        warnings.append(
+            "External threat intelligence lookups were blocked because external intelligence "
+            "is disabled by organization policy."
+        )
 
     # 1. Header analysis (also validates email_file exists)
     print("[+] Analysing email headers...")
@@ -249,22 +258,34 @@ def run_triage(email_file, use_apis=False):
             "sha256_hashes": [],
         }
 
-    # 3. Sender domain intel (passive VT domain lookup when online)
-    domain_intel = {"status": "not_requested"}
-    sender_domain = headers.get("from_domain")
-    if use_apis and sender_domain:
-        try:
-            domain_intel = check_virustotal_domain(sender_domain)
-        except Exception as exc:
-            warnings.append(f"Domain threat intel error: {exc.__class__.__name__}")
-            domain_intel = {"status": "error", "message": exc.__class__.__name__}
+    # 3. Sender domain intel (passive VT domain lookup when online & permitted)
+    if use_apis and not allow_external_intel:
+        domain_intel = {
+            "status": "blocked_by_policy",
+            "reason": "External intelligence lookups are disabled by organization policy.",
+        }
+    else:
+        domain_intel = {"status": "not_requested"}
+        sender_domain = headers.get("from_domain")
+        if effective_use_apis and sender_domain:
+            try:
+                domain_intel = check_virustotal_domain(
+                    sender_domain, allow_external_intel=True
+                )
+            except Exception as exc:
+                warnings.append(f"Domain threat intel error: {exc.__class__.__name__}")
+                domain_intel = {"status": "error", "message": exc.__class__.__name__}
 
     # 4. URL analysis
     print("[+] Analysing URLs...")
     url_results = []
     for url in iocs.get("urls", []):
         try:
-            result = analyze_url(url, use_apis=use_apis)
+            result = analyze_url(
+                url,
+                use_apis=use_apis,
+                allow_external_intel=allow_external_intel,
+            )
             url_results.append(result)
         except Exception as exc:
             warnings.append(f"URL analysis skipped for one indicator: {exc.__class__.__name__}")
@@ -272,7 +293,11 @@ def run_triage(email_file, use_apis=False):
     # 5. Attachment analysis
     print("[+] Analysing attachments...")
     try:
-        attachments = analyze_attachments(email_file, use_api=use_apis)
+        attachments = analyze_attachments(
+            email_file,
+            use_api=use_apis,
+            allow_external_intel=allow_external_intel,
+        )
     except Exception as exc:
         warnings.append(f"Attachment analysis failed: {exc.__class__.__name__}")
         attachments = {"email_file": Path(email_file).name, "total_attachments": 0, "attachments": []}
@@ -281,7 +306,7 @@ def run_triage(email_file, use_apis=False):
     print("[+] Calculating risk score...")
     risk = calculate_risk(headers, url_results, attachments, domain_intel=domain_intel)
     ioc_enrichment = _build_ioc_enrichment(
-        iocs, headers, url_results, attachments, domain_intel, use_apis
+        iocs, headers, url_results, attachments, domain_intel, effective_use_apis
     )
 
     return {
@@ -295,6 +320,60 @@ def run_triage(email_file, use_apis=False):
         "risk_assessment": risk,
         "warnings": warnings,
     }
+
+
+def run_triage_authorized(
+    email_file,
+    auth_context,
+    use_apis=False,
+    db_path=None,
+):
+    """Run email triage enforcing RBAC permission and active organization external-intel policy."""
+    _authorize_backend_operation(
+        auth_context,
+        "investigate_email",
+        resource_type="email_triage",
+        resource_id=Path(email_file).name,
+        db_path=db_path,
+    )
+
+    if use_apis:
+        intel_allowed, policy_reason = authorize_external_intel_request(
+            auth_context,
+            action="external_intel_lookup",
+            resource_type="email_triage",
+            resource_id=Path(email_file).name,
+            db_path=db_path,
+        )
+        report = run_triage(
+            email_file,
+            use_apis=True,
+            allow_external_intel=intel_allowed,
+        )
+        if not intel_allowed and policy_reason and policy_reason not in report["warnings"]:
+            report["warnings"].append(policy_reason)
+        return report
+
+    return run_triage(email_file, use_apis=False, allow_external_intel=False)
+
+
+def submit_urlscan_authorized(
+    url,
+    auth_context,
+    confirm_submit=False,
+    db_path=None,
+):
+    """Enforce RBAC and org external-intel policy before explicit single-URL URLScan submission."""
+    intel_allowed, policy_reason = authorize_external_intel_request(
+        auth_context,
+        action="urlscan_submission",
+        resource_type="urlscan",
+        resource_id=str(url or "")[:120],
+        db_path=db_path,
+    )
+    if not intel_allowed:
+        return {"status": "blocked_by_policy", "message": policy_reason}
+    return submit_urlscan(url, confirm_submit=confirm_submit, allow_external_intel=True)
 
 
 def save_report(report, output_path):

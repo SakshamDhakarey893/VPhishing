@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import tempfile
 import unittest
 from email.message import EmailMessage
@@ -105,9 +106,17 @@ class TestTriageAndIocExtractor(unittest.TestCase):
     def test_cli_main_missing_and_valid_file(self) -> None:
         self.assertEqual(cli_main.main(["analyze", str(self.tmp_path / "missing.eml")]), 1)
 
-        with patch("src.case_store.DEFAULT_DB_PATH", self.tmp_path / "cli_cases.db"):
-            rc = cli_main.main(["analyze", "samples/phishing/test_email.eml"])
-        self.assertEqual(rc, 0)
+        prev_url = os.environ.pop("DATABASE_URL", None)
+        prev_env = os.environ.pop("VPHISHING_ENV", None)
+        try:
+            with patch("src.case_store.DEFAULT_DB_PATH", self.tmp_path / "cli_cases.db"):
+                rc = cli_main.main(["analyze", "samples/phishing/test_email.eml"])
+            self.assertEqual(rc, 0)
+        finally:
+            if prev_url is not None:
+                os.environ["DATABASE_URL"] = prev_url
+            if prev_env is not None:
+                os.environ["VPHISHING_ENV"] = prev_env
 
 
 if __name__ == "__main__":

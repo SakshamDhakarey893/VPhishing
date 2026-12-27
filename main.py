@@ -6,14 +6,21 @@ import argparse
 import sys
 from pathlib import Path
 
-from src.case_store import save_case, validate_uploaded_eml
-from src.email_triage import run_triage, save_report
+from src.auth import build_local_dev_context
+from src.case_store import (
+    init_case_db,
+    is_production_environment,
+    resolve_database_url,
+    save_case,
+    validate_uploaded_eml,
+)
+from src.email_triage import run_triage_authorized, save_report
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="vphishing",
-        description="VPhishing - Phishing Email Analysis & Threat Intelligence CLI",
+        description="VPhishing - Phishing Email Analysis & Threat Intelligence CLI (Local Dev Only)",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -22,12 +29,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     analyze_cmd.add_argument(
         "--online",
         action="store_true",
-        help="Explicitly allow external VirusTotal / URLScan lookups using .env keys",
+        help="Explicitly allow external VirusTotal / URLScan lookups using .env keys (subject to org policy)",
     )
     analyze_cmd.add_argument(
         "--analyst",
         default="cli-analyst",
-        help="Analyst handle recorded on the SQLite case",
+        help="Local analyst handle recorded on the local SQLite case",
     )
     analyze_cmd.add_argument(
         "--export-json",
@@ -42,22 +49,41 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "analyze":
+        # Safeguard #2: Prevent unauthenticated CLI execution in production / multi-tenant PG mode
+        if is_production_environment() or resolve_database_url():
+            print(
+                "Error: Unauthenticated CLI triage is restricted to local development. "
+                "Production multi-tenant deployments require Auth0 authentication via the web dashboard.",
+                file=sys.stderr,
+            )
+            return 1
+
         eml_path = Path(args.eml_path)
         if not eml_path.is_file():
             print(f"Error: Email file not found: {eml_path}", file=sys.stderr)
             return 1
 
         try:
+            init_case_db()
+            local_ctx = build_local_dev_context(args.analyst)
             validation = validate_uploaded_eml(eml_path.name, eml_path.read_bytes())
-            report = run_triage(str(eml_path), use_apis=args.online)
+            report = run_triage_authorized(
+                str(eml_path),
+                auth_context=local_ctx,
+                use_apis=args.online,
+            )
             case_id = save_case(
                 report=report,
                 safe_filename=validation["safe_filename"],
                 email_sha256=validation["email_sha256"],
-                analyst=args.analyst,
-                external_intel_enabled=args.online,
+                analyst=local_ctx.email,
+                external_intel_enabled=bool(
+                    args.online and local_ctx.allow_external_intel
+                ),
+                organization_id=local_ctx.organization_id,
+                auth_context=local_ctx,
             )
-        except (FileNotFoundError, OSError, ValueError) as exc:
+        except (FileNotFoundError, OSError, ValueError, PermissionError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 

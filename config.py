@@ -34,7 +34,8 @@ class Config:
     UPLOAD_FOLDER: Path = Path(os.getenv("VPHISHING_UPLOAD_FOLDER", BASE_DIR / "uploads"))
     REPORTS_FOLDER: Path = Path(os.getenv("VPHISHING_REPORTS_FOLDER", BASE_DIR / "reports"))
     DATA_FOLDER: Path = Path(os.getenv("VPHISHING_DATA_FOLDER", BASE_DIR / "data"))
-    DB_PATH: Path = Path(os.getenv("VPHISHING_DB_PATH", DATA_FOLDER / "vphishing.db"))
+    DB_PATH: Path = Path(os.getenv("VPHISHING_DB_PATH", DATA_FOLDER / "vphishing_cases.db"))
+    DATABASE_URL: str = (os.getenv("DATABASE_URL") or "").strip()
     IOC_CSV_PATH: Path = Path(os.getenv("VPHISHING_IOC_CSV_PATH", DATA_FOLDER / "ioc_tracker.csv"))
 
     MAX_CONTENT_LENGTH: int = 10 * 1024 * 1024  # 10 MB upload limit

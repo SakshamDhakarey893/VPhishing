@@ -12,6 +12,7 @@ venv/
 .env
 .env.*
 !.env.example
+secrets.toml
 .streamlit/secrets.toml
 
 # SQLite databases
@@ -25,11 +26,16 @@ data/*.db
 reports/*
 !reports/.gitkeep
 
-# Temporary files and logs
+# Temporary files, logs, and backups
 *.tmp
 *.log
+*.bak
+*.backup
+*~
 logs/
 uploads/
 
 # Local investigation samples
 samples/
+.neon
+node_modules/

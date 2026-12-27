@@ -19,6 +19,33 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+try:
+    from src.migrations import (
+        DEFAULT_LOCAL_ORG_ID,
+        apply_postgres_migrations,
+        apply_sqlite_migrations,
+        normalize_postgres_dsn,
+    )
+    from src.permissions import (
+        PLATFORM_ONLY_ACTIONS,
+        AuthorizationError,
+        authorize_context_action,
+        has_permission,
+    )
+except ImportError:
+    from migrations import (
+        DEFAULT_LOCAL_ORG_ID,
+        apply_postgres_migrations,
+        apply_sqlite_migrations,
+        normalize_postgres_dsn,
+    )
+    from permissions import (
+        PLATFORM_ONLY_ACTIONS,
+        AuthorizationError,
+        authorize_context_action,
+        has_permission,
+    )
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "vphishing_cases.db"
 DEFAULT_LOG_PATH = PROJECT_ROOT / "logs" / "vphishing.log"
@@ -34,6 +61,8 @@ VALID_VERDICTS = (
     "Malicious",
     "Inconclusive",
 )
+VALID_ORG_ROLES = ("organization_admin", "analyst", "viewer")
+VALID_ALL_ROLES = ("platform_admin", "organization_admin", "analyst", "viewer")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _SHA256_RE = re.compile(r"^[a-fA-F0-9]{64}$")
 _DOMAIN_RE = re.compile(
@@ -199,6 +228,13 @@ def validate_uploaded_eml(
     }
 
 
+def resolve_database_url(db_path: Path | None = None) -> str:
+    """Return normalized PostgreSQL DSN from DATABASE_URL unless explicit SQLite db_path is passed."""
+    if db_path is not None:
+        return ""
+    return normalize_postgres_dsn(os.getenv("DATABASE_URL") or "")
+
+
 def generate_case_id() -> str:
     """Generate a unique case identifier such as CASE-20261227-A1B2C3D4."""
     date_part = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -206,7 +242,49 @@ def generate_case_id() -> str:
     return f"CASE-{date_part}-{token}"
 
 
-def _connect(db_path: Path | None = None) -> sqlite3.Connection:
+def generate_entity_id(prefix: str) -> str:
+    """Generate a prefixed random identifier for organizations, users, and memberships."""
+    return f"{prefix}_{secrets.token_hex(12)}"
+
+
+def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Normalize backend-specific types (datetime/JSONB) into consistent Python primitives."""
+    normalized: dict[str, Any] = {}
+    for key, value in row.items():
+        if isinstance(value, datetime):
+            dt = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            normalized[key] = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            normalized[key] = value
+    return normalized
+
+
+class _DbAdapter:
+    """Unified parameterized SQL interface over SQLite and PostgreSQL connections."""
+
+    def __init__(self, conn: Any, dialect: str) -> None:
+        self.conn = conn
+        self.dialect = dialect
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.dialect == "postgresql" else query
+
+    def bool_val(self, flag: bool) -> Any:
+        return bool(flag) if self.dialect == "postgresql" else (1 if flag else 0)
+
+    def execute(self, query: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        return self.conn.execute(self._sql(query), tuple(params))
+
+    def fetchone(self, query: str, params: tuple[Any, ...] | list[Any] = ()) -> dict[str, Any] | None:
+        row = self.execute(query, params).fetchone()
+        return _normalize_row(dict(row)) if row is not None else None
+
+    def fetchall(self, query: str, params: tuple[Any, ...] | list[Any] = ()) -> list[dict[str, Any]]:
+        rows = self.execute(query, params).fetchall()
+        return [_normalize_row(dict(r)) for r in rows]
+
+
+def _connect_sqlite(db_path: Path | None = None) -> sqlite3.Connection:
     target = _resolve_db_path(db_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(target, timeout=10.0)
@@ -216,12 +294,36 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _connect_postgres(dsn: str) -> Any:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError as exc:
+        raise RuntimeError(
+            "PostgreSQL backend requires psycopg[binary]. Run pip install -r requirements.txt."
+        ) from exc
+    try:
+        return psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10)
+    except Exception as exc:
+        raise RuntimeError(
+            f"PostgreSQL connection failed ({exc.__class__.__name__}). Verify DATABASE_URL and network access."
+        ) from None
+
+
 @contextmanager
 def _db_session(db_path: Path | None = None):
-    """Context manager that commits/rolls back and always closes SQLite connection."""
-    conn = _connect(db_path)
+    """Context manager yielding a dialect-aware _DbAdapter with safe commit/rollback."""
+    dsn = resolve_database_url(db_path)
+    if dsn:
+        conn = _connect_postgres(dsn)
+        dialect = "postgresql"
+    else:
+        conn = _connect_sqlite(db_path)
+        dialect = "sqlite"
+
+    adapter = _DbAdapter(conn, dialect)
     try:
-        yield conn
+        yield adapter
         conn.commit()
     except Exception:
         conn.rollback()
@@ -230,61 +332,824 @@ def _db_session(db_path: Path | None = None):
         conn.close()
 
 
-def init_case_db(db_path: Path | None = None) -> None:
-    """Initialize SQLite schema and safely migrate existing case_iocs columns."""
-    with _db_session(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS cases (
-                case_id TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                analyst TEXT NOT NULL,
-                filename TEXT NOT NULL,
-                email_sha256 TEXT NOT NULL,
-                sender TEXT NOT NULL,
-                risk_score INTEGER NOT NULL,
-                priority TEXT NOT NULL,
-                verdict TEXT NOT NULL,
-                analyst_notes TEXT NOT NULL DEFAULT '',
-                external_intel_enabled INTEGER NOT NULL DEFAULT 0,
-                report_json TEXT NOT NULL
-            )
-            """
+def _resolve_effective_org_id(
+    organization_id: str | None,
+    db_path: Path | None = None,
+) -> str:
+    """Resolve effective tenant ID, rejecting unscoped calls in production or PostgreSQL mode."""
+    cleaned = (organization_id or "").strip()
+    if cleaned:
+        return cleaned
+    if resolve_database_url(db_path) or is_production_environment():
+        raise ValueError(
+            "organization_id is required when operating in production or PostgreSQL multi-tenant mode."
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS case_iocs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                case_id TEXT NOT NULL,
-                ioc_type TEXT NOT NULL,
-                ioc_value TEXT NOT NULL,
-                source TEXT NOT NULL DEFAULT '',
-                reputation TEXT NOT NULL DEFAULT 'unknown',
-                provider TEXT NOT NULL DEFAULT 'offline',
-                detection_info TEXT NOT NULL DEFAULT '',
-                investigated_at TEXT NOT NULL DEFAULT '',
-                UNIQUE(case_id, ioc_type, ioc_value),
-                FOREIGN KEY(case_id) REFERENCES cases(case_id) ON DELETE CASCADE
+    return DEFAULT_LOCAL_ORG_ID
+
+
+def _enforce_org_operation_context(
+    auth_context: Any,
+    action: str,
+    organization_id: str | None = None,
+    resource_type: str = "",
+    resource_id: str = "",
+    db_path: Path | None = None,
+) -> str:
+    """Enforce backend AuthContext in production (or whenever supplied) and return verified org_id."""
+    if auth_context is not None:
+        return _authorize_backend_operation(
+            auth_context,
+            action,
+            target_organization_id=organization_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            db_path=db_path,
+        )
+    if is_production_environment():
+        try:
+            record_audit_event(
+                action="unauthorized_access",
+                actor_email="anonymous",
+                organization_id=(organization_id or "").strip() or None,
+                resource_type=resource_type or action,
+                resource_id=resource_id,
+                outcome="denied",
+                details={"attempted_action": action, "reason": "missing_auth_context_in_production"},
+                db_path=db_path,
             )
+        except Exception:
+            pass
+        raise AuthorizationError(
+            "Backend authorization context is required for tenant operations in production."
+        )
+    return _resolve_effective_org_id(organization_id, db_path=db_path)
+
+
+def _decode_json_field(raw_value: Any) -> dict[str, Any]:
+    if isinstance(raw_value, dict):
+        return raw_value
+    if not raw_value:
+        return {}
+    return json.loads(raw_value)
+
+
+def is_postgres_required() -> bool:
+    """Return True in production environments where PostgreSQL is mandatory."""
+    return is_production_environment()
+
+
+def init_case_db(
+    db_path: Path | None = None,
+    allow_production_postgres_ddl: bool = False,
+) -> None:
+    """Initialize SQLite locally or apply PostgreSQL migrations when explicitly allowed."""
+    if resolve_database_url(db_path) and is_production_environment() and not allow_production_postgres_ddl:
+        # Never run implicit DDL migrations on every request/startup in production PostgreSQL mode
+        return
+    with _db_session(db_path) as db:
+        if db.dialect == "postgresql":
+            apply_postgres_migrations(db.conn)
+        else:
+            apply_sqlite_migrations(db.conn)
+
+
+def create_organization(
+    name: str,
+    slug: str,
+    auth0_org_id: str | None = None,
+    allow_external_intel: bool = False,
+    organization_id: str | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Create a tenant organization record and return it."""
+    clean_name = (name or "").strip()
+    clean_slug = re.sub(r"[^a-z0-9-]+", "-", (slug or "").strip().lower()).strip("-")
+    if not clean_name or not clean_slug:
+        raise ValueError("Organization name and slug must be non-empty.")
+
+    init_case_db(db_path)
+    org_id = (organization_id or "").strip() or generate_entity_id("org")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_auth0_org = (auth0_org_id or "").strip() or None
+
+    with _db_session(db_path) as db:
+        db.execute(
             """
+            INSERT INTO organizations (
+                id, slug, name, auth0_org_id, allow_external_intel, is_active, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                org_id,
+                clean_slug,
+                clean_name,
+                clean_auth0_org,
+                db.bool_val(allow_external_intel),
+                db.bool_val(True),
+                now_iso,
+            ),
+        )
+        created = db.fetchone("SELECT * FROM organizations WHERE id = ?", (org_id,))
+    assert created is not None
+    return created
+
+
+def get_organization(
+    organization_id: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fetch an organization by primary ID."""
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        return db.fetchone("SELECT * FROM organizations WHERE id = ?", (organization_id,))
+
+
+def get_organization_by_auth0_id(
+    auth0_org_id: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fetch an organization by its Auth0 Organization ID claim."""
+    init_case_db(db_path)
+    clean_id = (auth0_org_id or "").strip()
+    if not clean_id:
+        return None
+    with _db_session(db_path) as db:
+        return db.fetchone(
+            "SELECT * FROM organizations WHERE auth0_org_id = ?", (clean_id,)
         )
 
-        # Safe additive migration for existing databases (preserves prior cases)
-        existing_cols = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(case_iocs)").fetchall()
-        }
-        enrichment_migrations = {
-            "source": "TEXT NOT NULL DEFAULT ''",
-            "reputation": "TEXT NOT NULL DEFAULT 'unknown'",
-            "provider": "TEXT NOT NULL DEFAULT 'offline'",
-            "detection_info": "TEXT NOT NULL DEFAULT ''",
-            "investigated_at": "TEXT NOT NULL DEFAULT ''",
-        }
-        for col_name, col_def in enrichment_migrations.items():
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE case_iocs ADD COLUMN {col_name} {col_def}")
+
+def list_organizations(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """List all registered organizations (platform-admin utility)."""
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        return db.fetchall("SELECT * FROM organizations ORDER BY created_at ASC")
+
+
+def upsert_user(
+    auth0_sub: str,
+    email: str,
+    display_name: str,
+    is_platform_admin: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Create or update an authenticated user keyed by immutable Auth0 subject ID."""
+    clean_sub = (auth0_sub or "").strip()
+    clean_email = (email or "").strip().lower()
+    if not clean_sub or not clean_email:
+        raise ValueError("auth0_sub and email are required to register a user.")
+    clean_name = (display_name or "").strip() or clean_email
+
+    init_case_db(db_path)
+    user_id = generate_entity_id("usr")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with _db_session(db_path) as db:
+        # Never elevate is_platform_admin during existing-user login upserts
+        db.execute(
+            """
+            INSERT INTO users (
+                id, auth0_sub, email, display_name, is_platform_admin,
+                is_active, last_login_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(auth0_sub) DO UPDATE SET
+                email = excluded.email,
+                display_name = excluded.display_name,
+                last_login_at = excluded.last_login_at
+            """,
+            (
+                user_id,
+                clean_sub,
+                clean_email,
+                clean_name,
+                db.bool_val(is_platform_admin),
+                db.bool_val(True),
+                now_iso,
+                now_iso,
+            ),
+        )
+        user = db.fetchone("SELECT * FROM users WHERE auth0_sub = ?", (clean_sub,))
+    assert user is not None
+    return user
+
+
+def get_user_by_sub(
+    auth0_sub: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a user by Auth0 subject identifier."""
+    init_case_db(db_path)
+    clean_sub = (auth0_sub or "").strip()
+    if not clean_sub:
+        return None
+    with _db_session(db_path) as db:
+        return db.fetchone("SELECT * FROM users WHERE auth0_sub = ?", (clean_sub,))
+
+
+def get_user_by_email(
+    email: str,
+    db_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Fetch a user by normalized email address."""
+    init_case_db(db_path)
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        return None
+    with _db_session(db_path) as db:
+        return db.fetchone("SELECT * FROM users WHERE LOWER(email) = ?", (clean_email,))
+
+
+def assign_membership(
+    organization_id: str,
+    user_id: str,
+    role: str,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Assign or update a user's organization role (organization_admin, analyst, viewer)."""
+    clean_role = (role or "").strip().lower()
+    if clean_role not in VALID_ORG_ROLES:
+        raise ValueError(
+            f"Unsupported organization role '{role}'. Expected one of {VALID_ORG_ROLES}."
+        )
+
+    init_case_db(db_path)
+    membership_id = generate_entity_id("mem")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with _db_session(db_path) as db:
+        db.execute(
+            """
+            INSERT INTO memberships (id, organization_id, user_id, role, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(organization_id, user_id) DO UPDATE SET
+                role = excluded.role
+            """,
+            (membership_id, organization_id, user_id, clean_role, now_iso),
+        )
+        row = db.fetchone(
+            "SELECT * FROM memberships WHERE organization_id = ? AND user_id = ?",
+            (organization_id, user_id),
+        )
+    assert row is not None
+    return row
+
+
+def list_user_memberships(
+    user_id: str,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return active organization memberships and roles for a verified user."""
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        return db.fetchall(
+            """
+            SELECT
+                m.id AS membership_id,
+                m.organization_id,
+                m.role,
+                o.slug AS organization_slug,
+                o.name AS organization_name,
+                o.auth0_org_id,
+                o.allow_external_intel
+            FROM memberships m
+            JOIN organizations o ON o.id = m.organization_id
+            WHERE m.user_id = ? AND o.is_active = ?
+            ORDER BY o.name ASC
+            """,
+            (user_id, db.bool_val(True)),
+        )
+
+
+def get_user_org_role(
+    user_id: str,
+    organization_id: str,
+    db_path: Path | None = None,
+) -> str | None:
+    """Return the user's role within a specific active organization, or None."""
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        row = db.fetchone(
+            """
+            SELECT m.role
+            FROM memberships m
+            JOIN organizations o ON o.id = m.organization_id
+            WHERE m.user_id = ? AND m.organization_id = ? AND o.is_active = ?
+            """,
+            (user_id, organization_id, db.bool_val(True)),
+        )
+    return str(row["role"]) if row else None
+
+
+def record_audit_event(
+    action: str,
+    actor_email: str,
+    organization_id: str | None = None,
+    actor_user_id: str | None = None,
+    resource_type: str = "",
+    resource_id: str = "",
+    outcome: str = "success",
+    details: dict[str, Any] | None = None,
+    db_path: Path | None = None,
+) -> None:
+    """Persist a structured security audit event scoped to an organization when known."""
+    init_case_db(db_path)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_org = (organization_id or "").strip() or None
+    clean_user = (actor_user_id or "").strip() or None
+
+    with _db_session(db_path) as db:
+        db.execute(
+            """
+            INSERT INTO audit_logs (
+                created_at, organization_id, actor_user_id, actor_email,
+                action, resource_type, resource_id, outcome, details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now_iso,
+                clean_org,
+                clean_user,
+                (actor_email or "unknown").strip()[:320],
+                (action or "").strip()[:120],
+                (resource_type or "").strip()[:64],
+                (resource_id or "").strip()[:128],
+                (outcome or "success").strip()[:32],
+                json.dumps(details or {}),
+            ),
+        )
+
+
+def _query_audit_logs_scoped(
+    organization_id: str,
+    limit: int = 200,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    clean_org = (organization_id or "").strip()
+    if not clean_org:
+        raise ValueError("organization_id is required to query audit logs.")
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        rows = db.fetchall(
+            """
+            SELECT id, created_at, organization_id, actor_user_id, actor_email,
+                   action, resource_type, resource_id, outcome, details_json
+            FROM audit_logs
+            WHERE organization_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (clean_org, limit),
+        )
+    for row in rows:
+        row["details"] = _decode_json_field(row.get("details_json"))
+    return rows
+
+
+def list_audit_logs(
+    organization_id: str,
+    limit: int = 200,
+    db_path: Path | None = None,
+    auth_context: Any = None,
+) -> list[dict[str, Any]]:
+    """Return audit events strictly scoped to a single organization (auth enforced in production)."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "view_audit_logs",
+        organization_id=organization_id,
+        resource_type="audit_logs",
+        db_path=db_path,
+    )
+    return _query_audit_logs_scoped(org_id, limit=limit, db_path=db_path)
+
+
+def _authorize_backend_operation(
+    auth_context: Any,
+    action: str,
+    target_organization_id: str | None = None,
+    resource_type: str = "",
+    resource_id: str = "",
+    db_path: Path | None = None,
+) -> str:
+    """Verify RBAC permission, tenant isolation, and live DB membership, auditing denials."""
+    actor_email = (getattr(auth_context, "email", "") or "unknown") if auth_context else "anonymous"
+    actor_user_id = getattr(auth_context, "user_id", None) if auth_context else None
+    active_org_id = (getattr(auth_context, "organization_id", "") or "").strip() if auth_context else ""
+
+    try:
+        live_role: str | None = None
+        authorize_context_action(
+            auth_context,
+            action,
+            target_organization_id=target_organization_id,
+        )
+
+        # Re-verify live DB user/membership state when backed by an authenticated DB user
+        if actor_user_id and action not in PLATFORM_ONLY_ACTIONS:
+            with _db_session(db_path) as db:
+                user_row = db.fetchone(
+                    "SELECT is_active, is_platform_admin FROM users WHERE id = ?",
+                    (actor_user_id,),
+                )
+            if not user_row or not bool(user_row.get("is_active", 0)):
+                raise AuthorizationError("User account is inactive or no longer exists.")
+
+            live_role = get_user_org_role(actor_user_id, active_org_id, db_path=db_path)
+            if not live_role:
+                raise AuthorizationError(
+                    "Organization membership is missing or the organization is inactive."
+                )
+            authorize_context_action(
+                auth_context,
+                action,
+                target_organization_id=target_organization_id,
+                effective_role_override=live_role,
+            )
+    except AuthorizationError as exc:
+        try:
+            record_audit_event(
+                action="unauthorized_access",
+                actor_email=actor_email,
+                organization_id=active_org_id or None,
+                actor_user_id=actor_user_id,
+                resource_type=resource_type or action,
+                resource_id=resource_id,
+                outcome="denied",
+                details={
+                    "attempted_action": action,
+                    "role": getattr(auth_context, "role", "none") if auth_context else "none",
+                    "reason": str(exc),
+                },
+                db_path=db_path,
+            )
+        except Exception:
+            pass
+        raise
+
+    return active_org_id
+
+
+def is_org_external_intel_allowed(
+    organization_id: str,
+    db_path: Path | None = None,
+) -> bool:
+    """Return True if the active organization permits external threat intelligence lookups."""
+    clean_org = (organization_id or "").strip()
+    if not clean_org:
+        return False
+    org = get_organization(clean_org, db_path=db_path)
+    return bool(org and bool(org.get("is_active", 1)) and bool(org.get("allow_external_intel", 0)))
+
+
+def authorize_external_intel_request(
+    auth_context: Any,
+    action: str = "external_intel_lookup",
+    resource_type: str = "email_triage",
+    resource_id: str = "",
+    db_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Enforce role permission and organization policy for external lookups, recording audit events."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "run_external_intel",
+        resource_type=resource_type,
+        resource_id=resource_id,
+        db_path=db_path,
+    )
+    allowed = is_org_external_intel_allowed(org_id, db_path=db_path)
+    actor_email = getattr(auth_context, "email", "unknown")
+    actor_user_id = getattr(auth_context, "user_id", None)
+
+    if not allowed:
+        reason = (
+            "External intelligence lookups are disabled for this organization. "
+            "An organization administrator can enable allow_external_intel in Organization Admin."
+        )
+        record_audit_event(
+            action=action,
+            actor_email=actor_email,
+            organization_id=org_id,
+            actor_user_id=actor_user_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            outcome="denied",
+            details={"reason": "org_external_intel_disabled"},
+            db_path=db_path,
+        )
+        return False, reason
+
+    record_audit_event(
+        action=action,
+        actor_email=actor_email,
+        organization_id=org_id,
+        actor_user_id=actor_user_id,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        outcome="success",
+        details={"policy": "allow_external_intel"},
+        db_path=db_path,
+    )
+    return True, ""
+
+
+def list_organization_members(
+    auth_context: Any,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """List users and roles belonging strictly to the caller's active organization."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "manage_members",
+        resource_type="organization",
+        db_path=db_path,
+    )
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        return db.fetchall(
+            """
+            SELECT
+                m.id AS membership_id,
+                m.organization_id,
+                m.user_id,
+                m.role,
+                m.created_at AS assigned_at,
+                u.email,
+                u.display_name,
+                u.is_active,
+                u.last_login_at
+            FROM memberships m
+            JOIN users u ON u.id = m.user_id
+            WHERE m.organization_id = ?
+            ORDER BY m.role ASC, u.email ASC
+            """,
+            (org_id,),
+        )
+
+
+def add_organization_member(
+    auth_context: Any,
+    user_email: str,
+    role: str,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Add an existing authenticated user to the active organization with a validated org role."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "manage_members",
+        resource_type="membership",
+        resource_id=(user_email or "").strip().lower(),
+        db_path=db_path,
+    )
+    clean_role = (role or "").strip().lower()
+    if clean_role not in VALID_ORG_ROLES:
+        raise ValueError(
+            f"Unsupported organization role '{role}'. Must be one of {VALID_ORG_ROLES}."
+        )
+
+    user = get_user_by_email(user_email, db_path=db_path)
+    if not user:
+        raise ValueError(
+            f"No signed-in VPhishing user found for email '{(user_email or '').strip().lower()}'."
+        )
+
+    membership = assign_membership(org_id, user["id"], clean_role, db_path=db_path)
+    record_audit_event(
+        action="member_added",
+        actor_email=auth_context.email,
+        organization_id=org_id,
+        actor_user_id=auth_context.user_id,
+        resource_type="membership",
+        resource_id=user["id"],
+        outcome="success",
+        details={"member_email": user["email"], "role": clean_role},
+        db_path=db_path,
+    )
+    return membership
+
+
+def _count_active_org_admins(db: _DbAdapter, organization_id: str) -> int:
+    row = db.fetchone(
+        """
+        SELECT COUNT(*) AS cnt
+        FROM memberships m
+        JOIN users u ON u.id = m.user_id
+        WHERE m.organization_id = ? AND m.role = 'organization_admin' AND u.is_active = ?
+        """,
+        (organization_id, db.bool_val(True)),
+    )
+    return int((row or {}).get("cnt", 0) or 0)
+
+
+def update_organization_member_role(
+    auth_context: Any,
+    target_user_id: str,
+    new_role: str,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Update an active organization member's role safely, preventing admin lockout."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "manage_members",
+        resource_type="membership",
+        resource_id=target_user_id,
+        db_path=db_path,
+    )
+    clean_role = (new_role or "").strip().lower()
+    if clean_role not in VALID_ORG_ROLES:
+        raise ValueError(
+            f"Unsupported organization role '{new_role}'. Must be one of {VALID_ORG_ROLES}."
+        )
+
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        existing = db.fetchone(
+            "SELECT * FROM memberships WHERE organization_id = ? AND user_id = ?",
+            (org_id, target_user_id),
+        )
+        if not existing:
+            raise ValueError("Target user is not a member of the active organization.")
+
+        if existing["role"] == "organization_admin" and clean_role != "organization_admin":
+            if _count_active_org_admins(db, org_id) <= 1:
+                raise ValueError(
+                    "Cannot demote the last active organization administrator."
+                )
+
+        db.execute(
+            "UPDATE memberships SET role = ? WHERE organization_id = ? AND user_id = ?",
+            (clean_role, org_id, target_user_id),
+        )
+        updated = db.fetchone(
+            "SELECT * FROM memberships WHERE organization_id = ? AND user_id = ?",
+            (org_id, target_user_id),
+        )
+
+    assert updated is not None
+    record_audit_event(
+        action="member_role_updated",
+        actor_email=auth_context.email,
+        organization_id=org_id,
+        actor_user_id=auth_context.user_id,
+        resource_type="membership",
+        resource_id=target_user_id,
+        outcome="success",
+        details={"previous_role": existing["role"], "new_role": clean_role},
+        db_path=db_path,
+    )
+    return updated
+
+
+def remove_organization_member(
+    auth_context: Any,
+    target_user_id: str,
+    db_path: Path | None = None,
+) -> bool:
+    """Safely remove a member from the active organization without losing cases/audit history."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "manage_members",
+        resource_type="membership",
+        resource_id=target_user_id,
+        db_path=db_path,
+    )
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        existing = db.fetchone(
+            "SELECT role FROM memberships WHERE organization_id = ? AND user_id = ?",
+            (org_id, target_user_id),
+        )
+        if not existing:
+            return False
+
+        if existing["role"] == "organization_admin" and _count_active_org_admins(db, org_id) <= 1:
+            raise ValueError(
+                "Cannot remove the last active organization administrator."
+            )
+
+        db.execute(
+            "DELETE FROM memberships WHERE organization_id = ? AND user_id = ?",
+            (org_id, target_user_id),
+        )
+
+    record_audit_event(
+        action="member_removed",
+        actor_email=auth_context.email,
+        organization_id=org_id,
+        actor_user_id=auth_context.user_id,
+        resource_type="membership",
+        resource_id=target_user_id,
+        outcome="success",
+        details={"removed_role": existing["role"]},
+        db_path=db_path,
+    )
+    return True
+
+
+def update_organization_settings(
+    auth_context: Any,
+    allow_external_intel: bool,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Update organization-scoped security policy settings for the caller's active org."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "manage_org_settings",
+        resource_type="organization",
+        db_path=db_path,
+    )
+    init_case_db(db_path)
+    with _db_session(db_path) as db:
+        db.execute(
+            "UPDATE organizations SET allow_external_intel = ? WHERE id = ?",
+            (db.bool_val(bool(allow_external_intel)), org_id),
+        )
+        updated = db.fetchone("SELECT * FROM organizations WHERE id = ?", (org_id,))
+
+    assert updated is not None
+    record_audit_event(
+        action="org_settings_updated",
+        actor_email=auth_context.email,
+        organization_id=org_id,
+        actor_user_id=auth_context.user_id,
+        resource_type="organization",
+        resource_id=org_id,
+        outcome="success",
+        details={"allow_external_intel": bool(allow_external_intel)},
+        db_path=db_path,
+    )
+    return updated
+
+
+def list_audit_logs_authorized(
+    auth_context: Any,
+    action_filter: str | None = None,
+    outcome_filter: str | None = None,
+    limit: int = 200,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Query organization-scoped audit logs strictly for authorized administrators."""
+    org_id = _authorize_backend_operation(
+        auth_context,
+        "view_audit_logs",
+        resource_type="audit_logs",
+        db_path=db_path,
+    )
+    rows = _query_audit_logs_scoped(org_id, limit=limit, db_path=db_path)
+    if action_filter and action_filter != "All actions":
+        rows = [r for r in rows if r["action"] == action_filter]
+    if outcome_filter and outcome_filter != "All outcomes":
+        rows = [r for r in rows if r["outcome"] == outcome_filter]
+    return rows
+
+
+def create_organization_as_platform_admin(
+    auth_context: Any,
+    name: str,
+    slug: str,
+    auth0_org_id: str | None = None,
+    allow_external_intel: bool = False,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Create a new tenant organization (strictly restricted to platform_admin)."""
+    _authorize_backend_operation(
+        auth_context,
+        "manage_organizations",
+        resource_type="organization",
+        resource_id=slug,
+        db_path=db_path,
+    )
+    org = create_organization(
+        name=name,
+        slug=slug,
+        auth0_org_id=auth0_org_id,
+        allow_external_intel=allow_external_intel,
+        db_path=db_path,
+    )
+    record_audit_event(
+        action="organization_created",
+        actor_email=auth_context.email,
+        organization_id=org["id"],
+        actor_user_id=auth_context.user_id,
+        resource_type="organization",
+        resource_id=org["id"],
+        outcome="success",
+        details={"slug": org["slug"], "allow_external_intel": bool(allow_external_intel)},
+        db_path=db_path,
+    )
+    return org
+
+
+def list_organizations_as_platform_admin(
+    auth_context: Any,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """List all tenant organizations (strictly restricted to platform_admin)."""
+    _authorize_backend_operation(
+        auth_context,
+        "manage_organizations",
+        resource_type="organization",
+        db_path=db_path,
+    )
+    return list_organizations(db_path=db_path)
 
 
 def save_case(
@@ -294,8 +1159,22 @@ def save_case(
     analyst: str,
     external_intel_enabled: bool,
     db_path: Path | None = None,
+    organization_id: str | None = None,
+    created_by_user_id: str | None = None,
+    auth_context: Any = None,
 ) -> str:
-    """Persist a triage report and enriched IOCs under a newly generated case_id."""
+    """Persist a triage report and enriched IOCs scoped to an organization."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "investigate_email",
+        organization_id=organization_id,
+        resource_type="case",
+        resource_id=safe_filename,
+        db_path=db_path,
+    )
+    if auth_context is not None:
+        created_by_user_id = getattr(auth_context, "user_id", created_by_user_id)
+        analyst = getattr(auth_context, "email", analyst) or analyst
     init_case_db(db_path)
     case_id = generate_case_id()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -305,27 +1184,37 @@ def save_case(
     iocs = report.get("ioc_results", {})
     enrichment_list = report.get("ioc_enrichment", []) or []
 
+    # Automated risk scoring never assigns a final malicious/benign security verdict
+    raw_verdict = str(risk.get("verdict", "Pending analyst review"))
+    initial_verdict = (
+        raw_verdict if raw_verdict in VALID_VERDICTS else "Pending analyst review"
+    )
+
     enriched_report = dict(report)
     enriched_report["case_metadata"] = {
         "case_id": case_id,
+        "organization_id": org_id,
         "created_at": now_iso,
         "analyst": analyst,
+        "created_by_user_id": created_by_user_id,
         "filename": safe_filename,
         "email_sha256": email_sha256,
         "external_intel_enabled": external_intel_enabled,
     }
 
-    with _db_session(db_path) as conn:
-        conn.execute(
+    with _db_session(db_path) as db:
+        db.execute(
             """
             INSERT INTO cases (
-                case_id, created_at, updated_at, analyst, filename, email_sha256,
-                sender, risk_score, priority, verdict, analyst_notes,
-                external_intel_enabled, report_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                case_id, organization_id, created_by_user_id, created_at, updated_at,
+                analyst, filename, email_sha256, sender, risk_score, priority,
+                verdict, analyst_notes, external_intel_enabled, report_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 case_id,
+                org_id,
+                created_by_user_id,
                 now_iso,
                 now_iso,
                 analyst.strip() or "local-analyst",
@@ -334,23 +1223,25 @@ def save_case(
                 str(headers.get("sender", ""))[:320],
                 int(risk.get("risk_score", 0)),
                 str(risk.get("priority", "LOW")),
-                str(risk.get("verdict", "Pending analyst review")),
+                initial_verdict,
                 "",
-                1 if external_intel_enabled else 0,
+                db.bool_val(external_intel_enabled),
                 json.dumps(enriched_report),
             ),
         )
 
         if enrichment_list:
             for item in enrichment_list:
-                conn.execute(
+                db.execute(
                     """
-                    INSERT OR IGNORE INTO case_iocs (
-                        case_id, ioc_type, ioc_value, source,
+                    INSERT INTO case_iocs (
+                        organization_id, case_id, ioc_type, ioc_value, source,
                         reputation, provider, detection_info, investigated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(organization_id, case_id, ioc_type, ioc_value) DO NOTHING
                     """,
                     (
+                        org_id,
                         case_id,
                         str(item.get("ioc_type", "")),
                         str(item.get("ioc_value", "")),
@@ -364,14 +1255,16 @@ def save_case(
         else:
             for ioc_type, values in (iocs or {}).items():
                 for val in values or []:
-                    conn.execute(
+                    db.execute(
                         """
-                        INSERT OR IGNORE INTO case_iocs (
-                            case_id, ioc_type, ioc_value, source,
+                        INSERT INTO case_iocs (
+                            organization_id, case_id, ioc_type, ioc_value, source,
                             reputation, provider, detection_info, investigated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(organization_id, case_id, ioc_type, ioc_value) DO NOTHING
                         """,
                         (
+                            org_id,
                             case_id,
                             str(ioc_type),
                             str(val),
@@ -383,6 +1276,23 @@ def save_case(
                         ),
                     )
 
+    if auth_context is not None:
+        record_audit_event(
+            action="case_created",
+            actor_email=getattr(auth_context, "email", analyst),
+            organization_id=org_id,
+            actor_user_id=created_by_user_id,
+            resource_type="case",
+            resource_id=case_id,
+            outcome="success",
+            details={
+                "filename": safe_filename,
+                "risk_score": int(risk.get("risk_score", 0)),
+                "external_intel_enabled": bool(external_intel_enabled),
+            },
+            db_path=db_path,
+        )
+
     return case_id
 
 
@@ -392,69 +1302,137 @@ def update_case_verdict(
     analyst_notes: str,
     analyst: str,
     db_path: Path | None = None,
+    organization_id: str | None = None,
+    reviewer_user_id: str | None = None,
+    auth_context: Any = None,
 ) -> bool:
-    """Update analyst verdict and notes on an existing case."""
+    """Update analyst verdict and notes on an existing case within the active organization."""
     if verdict not in VALID_VERDICTS:
         raise ValueError(f"Unsupported verdict '{verdict}'.")
 
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "update_verdict",
+        organization_id=organization_id,
+        resource_type="case",
+        resource_id=case_id,
+        db_path=db_path,
+    )
+    if auth_context is not None:
+        reviewer_user_id = getattr(auth_context, "user_id", reviewer_user_id)
+        analyst = getattr(auth_context, "email", analyst) or analyst
     init_case_db(db_path)
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     clean_notes = (analyst_notes or "").strip()[:2000]
 
-    with _db_session(db_path) as conn:
-        row = conn.execute(
-            "SELECT report_json FROM cases WHERE case_id = ?", (case_id,)
-        ).fetchone()
+    prev_verdict = ""
+    with _db_session(db_path) as db:
+        row = db.fetchone(
+            "SELECT verdict, report_json FROM cases WHERE case_id = ? AND organization_id = ?",
+            (case_id, org_id),
+        )
         if not row:
             return False
 
-        report = json.loads(row["report_json"])
+        prev_verdict = str(row.get("verdict") or "")
+        report = _decode_json_field(row["report_json"])
         report.setdefault("risk_assessment", {})["verdict"] = verdict
         report.setdefault("case_metadata", {})["analyst_notes"] = clean_notes
         report["case_metadata"]["last_reviewed_by"] = analyst.strip() or "local-analyst"
         report["case_metadata"]["updated_at"] = now_iso
 
-        conn.execute(
+        db.execute(
             """
             UPDATE cases
-            SET verdict = ?, analyst_notes = ?, updated_at = ?, report_json = ?
-            WHERE case_id = ?
+            SET verdict = ?, analyst_notes = ?, updated_at = ?,
+                last_reviewed_by_user_id = ?, report_json = ?
+            WHERE case_id = ? AND organization_id = ?
             """,
-            (verdict, clean_notes, now_iso, json.dumps(report), case_id),
+            (
+                verdict,
+                clean_notes,
+                now_iso,
+                reviewer_user_id,
+                json.dumps(report),
+                case_id,
+                org_id,
+            ),
+        )
+
+    if auth_context is not None:
+        record_audit_event(
+            action="verdict_updated",
+            actor_email=getattr(auth_context, "email", analyst),
+            organization_id=org_id,
+            actor_user_id=reviewer_user_id,
+            resource_type="case",
+            resource_id=case_id,
+            outcome="success",
+            details={
+                "previous_verdict": prev_verdict,
+                "new_verdict": verdict,
+                "notes_length": len(clean_notes),
+            },
+            db_path=db_path,
         )
     return True
 
 
-def list_cases(limit: int = 200, db_path: Path | None = None) -> list[dict[str, Any]]:
-    """List persisted investigation cases newest first."""
+def list_cases(
+    limit: int = 200,
+    db_path: Path | None = None,
+    organization_id: str | None = None,
+    auth_context: Any = None,
+) -> list[dict[str, Any]]:
+    """List persisted investigation cases for a single organization newest first."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "view_cases",
+        organization_id=organization_id,
+        resource_type="case",
+        db_path=db_path,
+    )
     init_case_db(db_path)
-    with _db_session(db_path) as conn:
-        rows = conn.execute(
+    with _db_session(db_path) as db:
+        return db.fetchall(
             """
-            SELECT case_id, created_at, updated_at, analyst, filename,
-                   email_sha256, sender, risk_score, priority, verdict,
+            SELECT case_id, organization_id, created_at, updated_at, analyst,
+                   filename, email_sha256, sender, risk_score, priority, verdict,
                    analyst_notes, external_intel_enabled
             FROM cases
-            ORDER BY created_at DESC, rowid DESC
+            WHERE organization_id = ?
+            ORDER BY created_at DESC, case_id DESC
             LIMIT ?
             """,
-            (limit,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+            (org_id, limit),
+        )
 
 
-def get_case(case_id: str, db_path: Path | None = None) -> dict[str, Any] | None:
-    """Fetch a single case and its decoded JSON report."""
+def get_case(
+    case_id: str,
+    db_path: Path | None = None,
+    organization_id: str | None = None,
+    auth_context: Any = None,
+) -> dict[str, Any] | None:
+    """Fetch a single tenant-scoped case and its decoded JSON report."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "view_cases",
+        organization_id=organization_id,
+        resource_type="case",
+        resource_id=case_id,
+        db_path=db_path,
+    )
     init_case_db(db_path)
-    with _db_session(db_path) as conn:
-        row = conn.execute(
-            "SELECT * FROM cases WHERE case_id = ?", (case_id,)
-        ).fetchone()
+    with _db_session(db_path) as db:
+        row = db.fetchone(
+            "SELECT * FROM cases WHERE case_id = ? AND organization_id = ?",
+            (case_id, org_id),
+        )
         if not row:
             return None
-        record = dict(row)
-        record["report"] = json.loads(record["report_json"])
-        return record
+        row["report"] = _decode_json_field(row.get("report_json"))
+        return row
 
 
 def list_all_iocs(
@@ -463,12 +1441,23 @@ def list_all_iocs(
     reputation: str | None = None,
     search: str | None = None,
     db_path: Path | None = None,
+    organization_id: str | None = None,
+    auth_context: Any = None,
 ) -> list[dict[str, Any]]:
-    """Query persisted IOCs with enrichment details and cross-case counts."""
+    """Query persisted IOCs strictly within one organization."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "view_iocs",
+        organization_id=organization_id,
+        resource_type="ioc",
+        resource_id=case_id or "",
+        db_path=db_path,
+    )
     init_case_db(db_path)
     query = """
         SELECT
             ci.case_id,
+            ci.organization_id,
             c.filename,
             c.verdict,
             c.created_at AS case_created_at,
@@ -482,13 +1471,17 @@ def list_all_iocs(
             (
                 SELECT COUNT(DISTINCT ci2.case_id)
                 FROM case_iocs ci2
-                WHERE ci2.ioc_type = ci.ioc_type AND ci2.ioc_value = ci.ioc_value
+                WHERE ci2.organization_id = ci.organization_id
+                  AND ci2.ioc_type = ci.ioc_type
+                  AND ci2.ioc_value = ci.ioc_value
             ) AS related_case_count
         FROM case_iocs ci
-        JOIN cases c ON c.case_id = ci.case_id
-        WHERE 1=1
+        JOIN cases c
+          ON c.case_id = ci.case_id
+         AND c.organization_id = ci.organization_id
+        WHERE ci.organization_id = ?
     """
-    params: list[str] = []
+    params: list[Any] = [org_id]
     if case_id and case_id != "All cases":
         query += " AND ci.case_id = ?"
         params.append(case_id)
@@ -504,34 +1497,54 @@ def list_all_iocs(
         params.extend([pattern, pattern])
     query += " ORDER BY ci.id DESC"
 
-    with _db_session(db_path) as conn:
-        rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+    with _db_session(db_path) as db:
+        return db.fetchall(query, params)
 
 
 def correlate_iocs(
     case_id: str | None = None,
     db_path: Path | None = None,
+    organization_id: str | None = None,
+    auth_context: Any = None,
 ) -> list[dict[str, Any]]:
-    """Identify IOCs shared across two or more distinct cases for analyst correlation."""
+    """Identify IOCs shared across two or more distinct cases within the same organization."""
+    org_id = _enforce_org_operation_context(
+        auth_context,
+        "view_iocs",
+        organization_id=organization_id,
+        resource_type="ioc_correlation",
+        resource_id=case_id or "",
+        db_path=db_path,
+    )
     init_case_db(db_path)
-    with _db_session(db_path) as conn:
-        rows = conn.execute(
-            """
+    with _db_session(db_path) as db:
+        if db.dialect == "postgresql":
+            case_agg = "STRING_AGG(DISTINCT ci.case_id, ',')"
+            file_agg = "STRING_AGG(DISTINCT c.filename, ',')"
+        else:
+            case_agg = "GROUP_CONCAT(DISTINCT ci.case_id)"
+            file_agg = "GROUP_CONCAT(DISTINCT c.filename)"
+
+        rows = db.fetchall(
+            f"""
             SELECT
                 ci.ioc_type,
                 ci.ioc_value,
                 COUNT(DISTINCT ci.case_id) AS case_count,
-                GROUP_CONCAT(DISTINCT ci.case_id) AS related_case_ids_raw,
-                GROUP_CONCAT(DISTINCT c.filename) AS related_filenames_raw,
+                {case_agg} AS related_case_ids_raw,
+                {file_agg} AS related_filenames_raw,
                 MAX(ci.reputation) AS reputation
             FROM case_iocs ci
-            JOIN cases c ON c.case_id = ci.case_id
+            JOIN cases c
+              ON c.case_id = ci.case_id
+             AND c.organization_id = ci.organization_id
+            WHERE ci.organization_id = ?
             GROUP BY ci.ioc_type, ci.ioc_value
             HAVING COUNT(DISTINCT ci.case_id) >= 2
             ORDER BY case_count DESC, ci.ioc_type, ci.ioc_value
-            """
-        ).fetchall()
+            """,
+            (org_id,),
+        )
 
     correlations: list[dict[str, Any]] = []
     for row in rows:
@@ -545,6 +1558,7 @@ def correlate_iocs(
         )
         correlations.append(
             {
+                "organization_id": org_id,
                 "ioc_type": row["ioc_type"],
                 "ioc_value": row["ioc_value"],
                 "case_count": int(row["case_count"]),
@@ -552,7 +1566,7 @@ def correlate_iocs(
                 "related_filenames": filenames,
                 "reputation": row["reputation"] or "unknown",
                 "correlation_note": (
-                    "Shared indicator observed across multiple cases; "
+                    "Shared indicator observed across multiple cases within this organization; "
                     "treat as supporting correlation rather than definitive attribution."
                 ),
             }
@@ -563,14 +1577,42 @@ def correlate_iocs(
 def build_structured_report(
     case_record: dict[str, Any],
     db_path: Path | None = None,
+    organization_id: str | None = None,
+    auth_context: Any = None,
 ) -> dict[str, Any]:
     """Assemble a structured SOC investigation report for a persisted case."""
+    case_id = case_record.get("case_id", "")
+    record_org = case_record.get("organization_id")
+    if auth_context is not None or is_production_environment():
+        effective_org = _enforce_org_operation_context(
+            auth_context,
+            "export_reports",
+            organization_id=organization_id or record_org,
+            resource_type="report",
+            resource_id=case_id,
+            db_path=db_path,
+        )
+        if record_org and record_org != effective_org:
+            record_audit_event(
+                action="unauthorized_access",
+                actor_email=getattr(auth_context, "email", "unknown"),
+                organization_id=effective_org,
+                actor_user_id=getattr(auth_context, "user_id", None),
+                resource_type="report",
+                resource_id=case_id,
+                outcome="denied",
+                details={"attempted_action": "export_reports", "reason": "cross_org_record"},
+                db_path=db_path,
+            )
+            raise AuthorizationError("Cross-organization report export denied.")
+    else:
+        effective_org = organization_id or record_org
+
     report = case_record.get("report", {})
     headers = report.get("header_analysis", {})
     urls = report.get("url_analysis", [])
     attachments = report.get("attachment_analysis", {}).get("attachments", [])
     risk = report.get("risk_assessment", {})
-    case_id = case_record.get("case_id", "")
 
     suspicious_urls = [
         {
@@ -597,6 +1639,7 @@ def build_structured_report(
 
     return {
         "case_id": case_id,
+        "organization_id": effective_org or DEFAULT_LOCAL_ORG_ID,
         "investigated_at": case_record.get("created_at"),
         "analyst": case_record.get("analyst"),
         "email_sender": headers.get("sender", case_record.get("sender", "")),
@@ -609,7 +1652,12 @@ def build_structured_report(
             "domain_intel": report.get("domain_intel", {}),
             "ioc_enrichment": report.get("ioc_enrichment", []),
         },
-        "correlated_iocs": correlate_iocs(case_id=case_id, db_path=db_path),
+        "correlated_iocs": correlate_iocs(
+            case_id=case_id,
+            db_path=db_path,
+            organization_id=effective_org,
+            auth_context=auth_context,
+        ),
         "risk_score": case_record.get("risk_score", risk.get("risk_score", 0)),
         "priority": case_record.get("priority", risk.get("priority", "LOW")),
         "analyst_verdict": case_record.get("verdict", risk.get("verdict", "Pending analyst review")),

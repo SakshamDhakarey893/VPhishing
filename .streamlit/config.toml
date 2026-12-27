@@ -4,5 +4,16 @@ maxUploadSize = 10
 enableXsrfProtection = true
 enableCORS = true
 
+[secrets]
+files = [
+    ".streamlit/secrets.toml",
+    "/etc/secrets/secrets.toml",
+    "secrets.toml",
+]
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
 [browser]
 gatherUsageStats = false

@@ -69,8 +69,14 @@ def calculate_sha256(file_data):
     return hashlib.sha256(file_data).hexdigest()
 
 
-def check_virustotal(file_hash):
+def check_virustotal(file_hash, allow_external_intel=True):
     """Retrieve an existing VirusTotal file report by SHA-256 without uploading files."""
+    if not allow_external_intel:
+        return {
+            "status": "blocked_by_policy",
+            "reason": "External intelligence lookups are disabled by organization policy.",
+        }
+
     if not _is_configured_key(VT_API_KEY):
         return {"status": "skipped", "reason": "VirusTotal API key not configured"}
 
@@ -117,7 +123,7 @@ def check_virustotal(file_hash):
     }
 
 
-def analyze_attachment(filename, file_data, use_api=False):
+def analyze_attachment(filename, file_data, use_api=False, allow_external_intel=True):
     """Analyse one attachment purely in memory without executing it."""
     safe_name = Path(filename or "unnamed_attachment").name
     extension = Path(safe_name).suffix.lower()
@@ -166,12 +172,14 @@ def analyze_attachment(filename, file_data, use_api=False):
 
     # Query VirusTotal using the SHA-256 hash only (never upload file bytes)
     if use_api:
-        result["virustotal"] = check_virustotal(file_hash)
+        result["virustotal"] = check_virustotal(
+            file_hash, allow_external_intel=allow_external_intel
+        )
 
     return result
 
 
-def analyze_attachments(email_path, use_api=False):
+def analyze_attachments(email_path, use_api=False, allow_external_intel=True):
     """Extract attachment data from an EML file in memory."""
     path = Path(email_path)
     if not path.is_file():
@@ -203,7 +211,12 @@ def analyze_attachments(email_path, use_api=False):
         if file_data is None:
             file_data = b""
 
-        result = analyze_attachment(filename, file_data, use_api=use_api)
+        result = analyze_attachment(
+            filename,
+            file_data,
+            use_api=use_api,
+            allow_external_intel=allow_external_intel,
+        )
         result["content_type"] = part.get_content_type()
         results.append(result)
 

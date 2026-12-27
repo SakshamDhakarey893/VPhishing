@@ -9,26 +9,40 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from unittest.mock import MagicMock, patch
+
 from src.case_store import (
     DEFAULT_DB_PATH,
+    DEFAULT_LOCAL_ORG_ID,
     VALID_VERDICTS,
+    assign_membership,
     build_structured_report,
     correlate_iocs,
+    create_organization,
+    get_case,
+    get_organization_by_auth0_id,
+    get_user_by_sub,
+    get_user_org_role,
     init_case_db,
     is_production_environment,
     is_valid_domain,
     is_valid_ipv4,
     is_valid_sha256,
     is_valid_url,
-    list_cases,
-    get_case,
     list_all_iocs,
+    list_audit_logs,
+    list_cases,
+    list_user_memberships,
+    record_audit_event,
+    resolve_database_url,
     resolve_db_path,
     save_case,
     update_case_verdict,
+    upsert_user,
     validate_uploaded_eml,
     sanitize_csv_cell,
 )
+from src.migrations import apply_postgres_migrations
 
 
 class TestVPhishingCaseStore(unittest.TestCase):
@@ -85,6 +99,11 @@ class TestVPhishingCaseStore(unittest.TestCase):
 
         self.assertIn("cases", tables)
         self.assertIn("case_iocs", tables)
+        self.assertIn("organizations", tables)
+        self.assertIn("users", tables)
+        self.assertIn("memberships", tables)
+        self.assertIn("audit_logs", tables)
+        self.assertIn("schema_migrations", tables)
 
     def test_save_and_retrieve_case(self):
         """Verify that a case can be saved and retrieved."""
@@ -244,7 +263,9 @@ class TestVPhishingCaseStore(unittest.TestCase):
         """Verify VPHISHING_DB_PATH overrides the default SQLite path and creates parent dirs."""
         prev_db = os.environ.get("VPHISHING_DB_PATH")
         prev_case_db = os.environ.get("VPHISHING_CASE_DB_PATH")
+        prev_url = os.environ.get("DATABASE_URL")
         try:
+            os.environ.pop("DATABASE_URL", None)
             os.environ.pop("VPHISHING_DB_PATH", None)
             os.environ.pop("VPHISHING_CASE_DB_PATH", None)
             self.assertEqual(resolve_db_path(), DEFAULT_DB_PATH)
@@ -274,6 +295,10 @@ class TestVPhishingCaseStore(unittest.TestCase):
                 os.environ.pop("VPHISHING_CASE_DB_PATH", None)
             else:
                 os.environ["VPHISHING_CASE_DB_PATH"] = prev_case_db
+            if prev_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_url
 
     def test_production_environment_detection(self):
         """Verify RENDER and VPHISHING_ENV production flags."""
@@ -299,6 +324,252 @@ class TestVPhishingCaseStore(unittest.TestCase):
                 os.environ.pop("VPHISHING_ENV", None)
             else:
                 os.environ["VPHISHING_ENV"] = prev_env
+
+    def test_legacy_v1_sqlite_safe_migration_preserves_existing_cases(self):
+        """Verify legacy single-tenant SQLite DB migrates cleanly without losing cases or IOCs."""
+        legacy_db = Path(self.temp_dir.name) / "legacy_v1.db"
+        with closing(sqlite3.connect(legacy_db)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE cases (
+                    case_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    analyst TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    email_sha256 TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    risk_score INTEGER NOT NULL,
+                    priority TEXT NOT NULL,
+                    verdict TEXT NOT NULL,
+                    analyst_notes TEXT NOT NULL DEFAULT '',
+                    external_intel_enabled INTEGER NOT NULL DEFAULT 0,
+                    report_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE case_iocs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id TEXT NOT NULL,
+                    ioc_type TEXT NOT NULL,
+                    ioc_value TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    reputation TEXT NOT NULL DEFAULT 'unknown',
+                    provider TEXT NOT NULL DEFAULT 'offline',
+                    detection_info TEXT NOT NULL DEFAULT '',
+                    investigated_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE(case_id, ioc_type, ioc_value),
+                    FOREIGN KEY(case_id) REFERENCES cases(case_id) ON DELETE CASCADE
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO cases VALUES (
+                    'CASE-LEGACY-001', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                    'legacy-analyst', 'old.eml', ?, 'legacy@example.com',
+                    65, 'HIGH', 'Suspicious', 'Preserved note', 0, '{"risk_assessment": {"risk_score": 65}}'
+                )
+                """,
+                ("d" * 64,),
+            )
+            conn.execute(
+                """
+                INSERT INTO case_iocs (case_id, ioc_type, ioc_value, source)
+                VALUES ('CASE-LEGACY-001', 'domains', 'legacy-phish.example', 'Legacy')
+                """
+            )
+            conn.commit()
+
+        init_case_db(legacy_db)
+
+        migrated_case = get_case("CASE-LEGACY-001", db_path=legacy_db)
+        self.assertIsNotNone(migrated_case)
+        assert migrated_case is not None
+        self.assertEqual(migrated_case["organization_id"], DEFAULT_LOCAL_ORG_ID)
+        self.assertEqual(migrated_case["analyst_notes"], "Preserved note")
+
+        migrated_iocs = list_all_iocs(case_id="CASE-LEGACY-001", db_path=legacy_db)
+        self.assertEqual(len(migrated_iocs), 1)
+        self.assertEqual(migrated_iocs[0]["ioc_value"], "legacy-phish.example")
+        self.assertEqual(migrated_iocs[0]["organization_id"], DEFAULT_LOCAL_ORG_ID)
+
+    def test_organization_user_membership_and_audit_logs(self):
+        """Verify organization, user, RBAC membership, and scoped audit log persistence."""
+        org_a = create_organization(
+            name="Alpha Corp SOC",
+            slug="alpha-corp",
+            auth0_org_id="org_auth0_alpha",
+            allow_external_intel=True,
+            db_path=self.db_path,
+        )
+        org_b = create_organization(
+            name="Beta Bank SOC",
+            slug="beta-bank",
+            auth0_org_id="org_auth0_beta",
+            db_path=self.db_path,
+        )
+        self.assertEqual(
+            (get_organization_by_auth0_id("org_auth0_alpha", self.db_path) or {}).get("id"),
+            org_a["id"],
+        )
+
+        user = upsert_user(
+            auth0_sub="auth0|analyst1",
+            email="Analyst1@Alpha.example",
+            display_name="Analyst One",
+            is_platform_admin=False,
+            db_path=self.db_path,
+        )
+        self.assertEqual(user["email"], "analyst1@alpha.example")
+        # Re-upserting with admin flag must not silently elevate existing user
+        reloaded_user = upsert_user(
+            auth0_sub="auth0|analyst1",
+            email="analyst1@alpha.example",
+            display_name="Analyst One Updated",
+            is_platform_admin=True,
+            db_path=self.db_path,
+        )
+        self.assertEqual(reloaded_user["is_platform_admin"], 0)
+        self.assertEqual((get_user_by_sub("auth0|analyst1", self.db_path) or {}).get("id"), user["id"])
+
+        assign_membership(org_a["id"], user["id"], "analyst", db_path=self.db_path)
+        self.assertEqual(get_user_org_role(user["id"], org_a["id"], self.db_path), "analyst")
+        self.assertIsNone(get_user_org_role(user["id"], org_b["id"], self.db_path))
+
+        memberships = list_user_memberships(user["id"], db_path=self.db_path)
+        self.assertEqual([m["organization_id"] for m in memberships], [org_a["id"]])
+
+        with self.assertRaises(ValueError):
+            assign_membership(org_a["id"], user["id"], "platform_admin", db_path=self.db_path)
+
+        record_audit_event(
+            action="case_created",
+            actor_email=user["email"],
+            organization_id=org_a["id"],
+            actor_user_id=user["id"],
+            resource_type="case",
+            resource_id="CASE-1",
+            details={"risk_score": 40},
+            db_path=self.db_path,
+        )
+        record_audit_event(
+            action="case_created",
+            actor_email="beta@beta.example",
+            organization_id=org_b["id"],
+            resource_type="case",
+            resource_id="CASE-2",
+            db_path=self.db_path,
+        )
+        alpha_logs = list_audit_logs(org_a["id"], db_path=self.db_path)
+        self.assertEqual(len(alpha_logs), 1)
+        self.assertEqual(alpha_logs[0]["resource_id"], "CASE-1")
+        self.assertEqual(alpha_logs[0]["details"]["risk_score"], 40)
+
+    def test_cross_organization_case_and_ioc_isolation(self):
+        """Verify Org A cannot read, mutate, or correlate Org B cases or IOCs."""
+        org_a = create_organization("Org Alpha", "org-alpha", db_path=self.db_path)["id"]
+        org_b = create_organization("Org Beta", "org-beta", db_path=self.db_path)["id"]
+
+        case_a = save_case(
+            report=self.sample_report,
+            safe_filename="alpha_phish.eml",
+            email_sha256="1" * 64,
+            analyst="alpha@example.com",
+            external_intel_enabled=False,
+            db_path=self.db_path,
+            organization_id=org_a,
+        )
+        case_b = save_case(
+            report=self.sample_report,
+            safe_filename="beta_phish.eml",
+            email_sha256="2" * 64,
+            analyst="beta@example.com",
+            external_intel_enabled=False,
+            db_path=self.db_path,
+            organization_id=org_b,
+        )
+
+        # Case listing and ID lookup are strictly scoped
+        self.assertEqual([c["case_id"] for c in list_cases(db_path=self.db_path, organization_id=org_a)], [case_a])
+        self.assertIsNone(get_case(case_b, db_path=self.db_path, organization_id=org_a))
+
+        # Cross-tenant verdict update fails closed and leaves Case B unchanged
+        updated = update_case_verdict(
+            case_id=case_b,
+            verdict="Malicious",
+            analyst_notes="Tamper attempt",
+            analyst="alpha@example.com",
+            db_path=self.db_path,
+            organization_id=org_a,
+        )
+        self.assertFalse(updated)
+        case_b_rec = get_case(case_b, db_path=self.db_path, organization_id=org_b)
+        assert case_b_rec is not None
+        self.assertEqual(case_b_rec["verdict"], "Pending analyst review")
+
+        # Shared IOC value in Org A & Org B must NOT correlate across tenant boundary
+        iocs_a = list_all_iocs(db_path=self.db_path, organization_id=org_a)
+        self.assertTrue(all(row["related_case_count"] == 1 for row in iocs_a))
+        self.assertEqual(correlate_iocs(db_path=self.db_path, organization_id=org_a), [])
+
+        # Automated score stays separate from verdict
+        high_score_report = dict(self.sample_report)
+        high_score_report["risk_assessment"] = {
+            "risk_score": 95,
+            "priority": "CRITICAL",
+            "verdict": "Pending analyst review",
+            "reasons": ["Multiple indicators"],
+        }
+        high_case_id = save_case(
+            report=high_score_report,
+            safe_filename="high.eml",
+            email_sha256="3" * 64,
+            analyst="alpha@example.com",
+            external_intel_enabled=False,
+            db_path=self.db_path,
+            organization_id=org_a,
+        )
+        high_case = get_case(high_case_id, db_path=self.db_path, organization_id=org_a)
+        assert high_case is not None
+        self.assertEqual(high_case["risk_score"], 95)
+        self.assertEqual(high_case["verdict"], "Pending analyst review")
+
+    def test_postgres_dsn_normalization_and_tenant_enforcement(self):
+        """Verify DATABASE_URL requires explicit organization_id and translates PostgreSQL DDL/SQL."""
+        prev_url = os.environ.get("DATABASE_URL")
+        os.environ["DATABASE_URL"] = "postgres://user:pass@localhost:5432/vphishing"
+        try:
+            self.assertEqual(
+                resolve_database_url(),
+                "postgresql://user:pass@localhost:5432/vphishing",
+            )
+            with self.assertRaisesRegex(ValueError, "organization_id is required"):
+                list_cases()
+
+            mock_conn = MagicMock()
+            apply_postgres_migrations(mock_conn)
+            ddl_calls = " ".join(str(c.args[0]) for c in mock_conn.execute.call_args_list)
+            self.assertIn("CREATE TABLE IF NOT EXISTS organizations", ddl_calls)
+            self.assertIn("FOREIGN KEY(organization_id, case_id)", ddl_calls)
+
+            mock_cur = MagicMock()
+            mock_cur.fetchall.return_value = []
+            mock_conn.execute.return_value = mock_cur
+            with patch("src.case_store._connect_postgres", return_value=mock_conn):
+                rows = correlate_iocs(organization_id="org_pg_1")
+            self.assertEqual(rows, [])
+            last_sql = mock_conn.execute.call_args_list[-1].args[0]
+            self.assertIn("STRING_AGG(DISTINCT ci.case_id, ',')", last_sql)
+            self.assertIn("%s", last_sql)
+            self.assertNotIn("?", last_sql)
+        finally:
+            if prev_url is None:
+                os.environ.pop("DATABASE_URL", None)
+            else:
+                os.environ["DATABASE_URL"] = prev_url
 
 
 if __name__ == "__main__":
